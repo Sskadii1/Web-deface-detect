@@ -1,0 +1,11 @@
+# Core runtime + test dependencies (NO TensorFlow required)
+# Exact verified versions from .venv on Python 3.12.16:
+beautifulsoup4==4.15.0
+h5py==3.16.0
+numpy==2.5.5
+pillow==13.0.0
+playwright==1.66.1
+psutil==7.2.2
+pytest==9.2.0
+pyyaml==6.0.5
+ruff==0.17.8

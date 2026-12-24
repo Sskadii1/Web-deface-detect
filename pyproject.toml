@@ -1,0 +1,52 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "web-deface-detect"
+version = "2.0.0"
+description = "Modular website change and defacement monitoring tool for SOC operators"
+requires-python = ">=3.11"
+dependencies = [
+    "beautifulsoup4>=4.12,<5",
+    "numpy>=1.26,<3",
+    "pillow>=10.0,<14",
+    "playwright>=1.50,<2",
+    "pyyaml>=6.0,<7",
+    "psutil>=5.9,<8",
+]
+
+[project.optional-dependencies]
+dev = [
+    "h5py>=3.10,<4",
+    "pytest>=8.0,<10",
+    "ruff>=0.6,<1",
+]
+ml = [
+    "h5py>=3.10,<4",
+    "tensorflow-cpu>=2.16,<3",
+    "tf-keras>=2.16,<3",
+]
+
+[project.scripts]
+web-deface-detect = "web_deface_detect.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+markers = [
+    "e2e: End-to-end browser tests using real Playwright Chromium",
+    "real_ml: Real TensorFlow/Keras HDF5 model verification tests",
+]
+
+[tool.ruff]
+line-length = 110
+target-version = "py312"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W"]
+ignore = ["E501"]

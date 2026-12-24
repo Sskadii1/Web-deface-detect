@@ -1,0 +1,9 @@
+# Optional isolated ML verification dependencies (Python 3.12.16)
+# Exact verified versions installed in .venv-ml:
+h5py==3.14.0
+numpy==2.5.5
+pillow==13.0.0
+pytest==9.2.0
+pyyaml==6.0.5
+tensorflow-cpu==2.22.0
+tf-keras==2.22.0

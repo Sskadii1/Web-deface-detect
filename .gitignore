@@ -1,0 +1,26 @@
+# Virtual environments
+.venv/
+.venv-ml/
+venv/
+
+# Python caches
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+
+# Local runtime data & generated artifacts
+data/
+demo_output/
+*.db
+*.db-wal
+*.db-shm
+*.jsonl
+*.png
+*.html
+!docs/*.html
+
+# Local configs containing operator endpoints/secrets
+config.yaml
+.env

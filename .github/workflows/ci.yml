@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  push:
+    branches: [main, "feat/**"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  core-and-e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install core dependencies (no TensorFlow)
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-core.txt
+          python -m playwright install --with-deps chromium
+      - name: Lint with ruff
+        run: ruff check src tests checker.py
+      - name: Run CLI without TensorFlow
+        run: |
+          python checker.py --help
+          python checker.py doctor --json
+      - name: Run unit & integration tests
+        run: pytest -m "not e2e and not real_ml" -v
+      - name: Run local Chromium E2E tests
+        run: pytest -m e2e -v
+
+  real-ml-optional:
+    runs-on: ubuntu-latest
+    if: ${{ github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message || '', '[run-ml]') }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install optional ML dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-ml.txt
+      - name: Verify real final_model.h5
+        run: pytest tests/test_ml_real_h5.py -m real_ml -v
+
+  docker-verify:
+    runs-on: ubuntu-latest
+    if: ${{ github.event_name == 'workflow_dispatch' }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run non-privileged Docker verification script
+        run: bash scripts/verify_docker_linux.sh

@@ -1,0 +1,93 @@
+# Example configuration for Web-deface-detect (NO secrets, NO real targets)
+# Replace placeholder URLs with authorized HTTP(S) targets before running.
+
+render:
+  viewport_width: 1280
+  viewport_height: 720
+  locale: "en-US"
+  timezone_id: "UTC"
+  device_scale_factor: 1.0
+  color_scheme: "light"
+  timeout_ms: 30000
+  settle_ms: 500
+  max_full_page_height: 4000
+  max_pixels: 12000000
+  max_image_bytes: 8388608
+
+policy:
+  block_private_ips: true
+  allow_subresource_hosts: []
+  allow_iframe_hosts: []
+  max_redirects: 5
+  max_requests_per_scan: 200
+  max_mask_area_ratio: 0.25
+  chromium_sandbox: true
+  ignore_https_errors: false
+
+thresholds:
+  # EXPERIMENTAL_UNVERIFIED_DEFAULTS — chưa hiệu chuẩn trên dữ liệu SOC thực tế
+  rules_version: "1.0.0"
+  ssim_unchanged_min: 0.985
+  ssim_major_change_max: 0.72
+  ssim_below_fold_review_max: 0.95
+  phash_unchanged_max: 4
+  phash_major_change_min: 14
+  changed_pixel_unchanged_max: 0.015
+  changed_pixel_major_min: 0.25
+  text_similarity_unchanged_min: 0.97
+  text_similarity_major_max: 0.50
+  dom_similarity_unchanged_min: 0.95
+  dom_similarity_major_max: 0.55
+  recovery_consecutive_clean: 2
+  recapture_confirm: true
+
+ml:
+  # Giữ false cho tới khi môi trường TensorFlow/Keras và nhãn mô hình được xác minh đầy đủ.
+  enabled: false
+  mode: "observe"
+  require_ml: false
+  model_path: "final_model.h5"
+  expected_sha256: "86e87fd7410be63089f6c56719daf4ab4ab319e19da59e91d815f8337c9d865c"
+  input_height: 250
+  input_width: 250
+  expected_num_outputs: 5
+  labels_verified: false
+
+storage:
+  data_dir: "data"
+  db_path: "data/monitor.db"
+  evidence_dir: "data/evidence"
+  events_jsonl_path: "data/events.jsonl"
+  retention_days: 30
+  max_storage_bytes: 2147483648
+
+alerts:
+  console_enabled: true
+  jsonl_enabled: true
+  webhook:
+    enabled: false
+    url: ""
+    secret_env: "WEB_DEFACE_WEBHOOK_SECRET"
+    timeout_sec: 5.0
+    max_retries: 3
+    backoff_base_sec: 0.5
+    verify_tls: true
+
+scheduler:
+  max_concurrency: 2
+  default_interval_sec: 300
+  max_retries: 2
+  backoff_base_sec: 1.0
+  jitter_ratio: 0.2
+
+targets:
+  - id: "example-portal"
+    url: "https://example.org/"
+    interval_sec: 300
+    enabled: true
+    allowed_hosts:
+      - "example.org"
+    ignore_selectors: []
+    ready_selector: null
+    trusted_external_domains: []
+    max_mask_area_ratio: 0.25

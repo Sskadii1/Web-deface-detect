@@ -27,6 +27,9 @@ ml = [
     "tensorflow-cpu>=2.16,<3",
     "tf-keras>=2.16,<3",
 ]
+onnx = [
+    "onnxruntime>=1.18,<2",
+]
 
 [project.scripts]
 web-deface-detect = "web_deface_detect.cli:main"

@@ -92,6 +92,7 @@ class MLConfig:
     enabled: bool = False
     mode: str = "observe"  # "observe" (default, non-voting)
     require_ml: bool = False
+    backend: str = "keras_h5"  # "keras_h5" | "onnx"
     model_path: str | None = None
     expected_sha256: str | None = None
     input_height: int = 250
@@ -101,6 +102,9 @@ class MLConfig:
         default_factory=lambda: {0: "clean", 1: "defaced"}
     )
     labels_verified: bool = False
+    temperature: float = 1.0
+    conformal_alpha: float = 0.05
+    conformal_qhat: float | None = None
 
 
 @dataclass(frozen=True)
@@ -364,12 +368,29 @@ def parse_config_dict(raw: dict[str, Any], base_dir: Path | None = None) -> AppC
             model_path = str((base / mp).resolve())
         else:
             model_path = str(mp)
+    ml_backend = str(ml_raw.get("backend", "keras_h5")).strip().lower()
+    if ml_backend not in {"keras_h5", "onnx"}:
+        raise ConfigError(
+            f"Unsupported ml.backend '{ml_backend}': expected 'keras_h5' or 'onnx'"
+        )
+    ml_temp_raw = ml_raw.get("temperature", 1.0)
+    if isinstance(ml_temp_raw, bool) or not isinstance(ml_temp_raw, (int, float)) or float(ml_temp_raw) <= 0.0:
+        raise ConfigError("ml.temperature must be a positive number")
+    ml_temp = float(ml_temp_raw)
+    ml_alpha = _check_ratio(ml_raw.get("conformal_alpha", 0.05), "ml.conformal_alpha", 1e-6, 0.999999)
+    ml_qhat_raw = ml_raw.get("conformal_qhat")
+    ml_qhat = (
+        _check_ratio(ml_qhat_raw, "ml.conformal_qhat", 0.0, 1.0)
+        if ml_qhat_raw is not None
+        else None
+    )
     ml_labels_raw = ml_raw.get("class_labels") or {0: "clean", 1: "defaced"}
     ml_labels = {int(k): str(v) for k, v in ml_labels_raw.items()}
     ml = MLConfig(
         enabled=bool(ml_raw.get("enabled", False)),
         mode=ml_mode,
         require_ml=bool(ml_raw.get("require_ml", False)),
+        backend=ml_backend,
         model_path=model_path,
         expected_sha256=(
             str(ml_raw["expected_sha256"]).lower()
@@ -387,6 +408,9 @@ def parse_config_dict(raw: dict[str, Any], base_dir: Path | None = None) -> AppC
         ),
         class_labels=ml_labels,
         labels_verified=bool(ml_raw.get("labels_verified", False)),
+        temperature=ml_temp,
+        conformal_alpha=ml_alpha,
+        conformal_qhat=ml_qhat,
     )
 
     st_raw = raw.get("storage") or {}

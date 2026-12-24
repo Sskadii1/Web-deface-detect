@@ -28,6 +28,7 @@ from .decision import (
     decide_non_ok_capture,
     evaluate_diff,
 )
+from .detectors.base import DetectorRegistry
 from .evidence import atomic_write_json, random_evidence_path
 from .incidents import process_incident_state
 from .ml import MLAdapter
@@ -51,6 +52,11 @@ def snapshot_to_dict(snap: PageSnapshot) -> dict[str, Any]:
         "full_page_truncated": snap.full_page_truncated,
         "full_page_height": snap.full_page_height,
         "viewport_height": snap.viewport_height,
+        "dom_pqgrams": list(snap.dom_pqgrams),
+        "inline_script_hashes": list(snap.inline_script_hashes),
+        "form_actions": list(snap.form_actions),
+        "script_sri": [list(pair) for pair in snap.script_sri],
+        "security_headers": [list(pair) for pair in snap.security_headers],
     }
 
 
@@ -73,6 +79,19 @@ def snapshot_from_dict(d: dict[str, Any]) -> PageSnapshot:
         full_page_truncated=bool(d.get("full_page_truncated", False)),
         full_page_height=int(d.get("full_page_height", 0)),
         viewport_height=int(d.get("viewport_height", 0)),
+        dom_pqgrams=tuple(str(g) for g in (d.get("dom_pqgrams") or ())),
+        inline_script_hashes=tuple(str(h) for h in (d.get("inline_script_hashes") or ())),
+        form_actions=tuple(str(a) for a in (d.get("form_actions") or ())),
+        script_sri=tuple(
+            (str(pair[0]), str(pair[1]))
+            for pair in (d.get("script_sri") or ())
+            if isinstance(pair, (list, tuple)) and len(pair) == 2
+        ),
+        security_headers=tuple(
+            (str(pair[0]), str(pair[1]))
+            for pair in (d.get("security_headers") or ())
+            if isinstance(pair, (list, tuple)) and len(pair) == 2
+        ),
     )
 
 
@@ -86,11 +105,13 @@ class MonitorEngine:
         *,
         ml_adapter: MLAdapter | None = None,
         test_allowance: TestNetworkAllowance | None = None,
+        detector_registry: DetectorRegistry | None = None,
     ) -> None:
         self.config = config
         self.store = store
         self.ml_adapter = ml_adapter or MLAdapter(config.ml)
         self.test_allowance = test_allowance
+        self.detector_registry = detector_registry
 
     def capture_baseline_draft(self, target: TargetConfig) -> dict[str, Any]:
         cap = capture_target(
@@ -194,6 +215,7 @@ class MonitorEngine:
                 important_link_patterns=target.important_link_patterns,
                 current_capture_reason_codes=tuple(cap.reason_codes),
                 diff_output_path=diff_img_candidate,
+                detector_registry=self.detector_registry,
             )
             diff_summary = metrics.diff_summary
             initial_decision = evaluate_diff(
@@ -281,6 +303,7 @@ class MonitorEngine:
                         important_link_patterns=target.important_link_patterns,
                         current_capture_reason_codes=tuple(recap.reason_codes),
                         diff_output_path=diff_img_confirm,
+                        detector_registry=self.detector_registry,
                     )
                     recap_ml_status, recap_ml_reasons, recap_ml_detail = self._run_ml_if_available(
                         recap.viewport_path

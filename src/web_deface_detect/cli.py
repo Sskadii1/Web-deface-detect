@@ -14,6 +14,7 @@ from .alerts import convert_legacy_json_log
 from .config import AppConfig, ConfigError, TargetConfig, load_config
 from .demo import run_demo
 from .engine import MonitorEngine
+from .eval_harness import LeakageError, evaluate_dataset
 from .evidence import check_free_space
 from .ml import MLAdapter, MLStartupError
 from .network_policy import NetworkPolicyError, load_test_allowance_from_env
@@ -370,6 +371,38 @@ def _cmd_migrate_legacy(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _cmd_evaluate(args: argparse.Namespace) -> int:
+    try:
+        report = evaluate_dataset(
+            args.manifest,
+            alpha=args.alpha,
+            near_dup_max_distance=args.near_dup_distance,
+            enforce_temporal=not args.no_temporal_check,
+        )
+    except LeakageError as exc:
+        err_payload = {
+            "error": exc.reason_code,
+            "message": str(exc),
+            "details": exc.details,
+        }
+        if args.json:
+            _print_output(err_payload, as_json=True)
+        else:
+            print(f"Leakage error ({exc.reason_code}): {exc}", file=sys.stderr)
+        return EXIT_CONFIG_ERROR
+    except Exception as exc:
+        print(f"Evaluation error: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+
+    if args.output:
+        out_path = Path(args.output)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
+
+    _print_output(report, as_json=args.json or not args.output)
+    return EXIT_OK
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="checker.py",
@@ -444,6 +477,26 @@ def build_parser() -> argparse.ArgumentParser:
     p_mig.add_argument("--output", required=True, help="Tệp JSONL đích")
     p_mig.add_argument("--json", action="store_true", help="Xuất định dạng JSON")
 
+    p_eval = sub.add_parser(
+        "evaluate",
+        help="Đánh giá bộ dữ liệu train/val/test với kiểm tra leakage, hiệu chuẩn và conformal prediction",
+    )
+    p_eval.add_argument("--manifest", required=True, help="Đường dẫn tệp manifest JSON/JSONL")
+    p_eval.add_argument("--output", "-o", help="Đường dẫn tệp báo cáo JSON đầu ra")
+    p_eval.add_argument("--alpha", type=float, default=0.05, help="Mức lỗi conformal alpha (mặc định 0.05)")
+    p_eval.add_argument(
+        "--near-dup-distance",
+        type=int,
+        default=4,
+        help="Ngưỡng khoảng cách Hamming dHash phát hiện near-duplicate giữa các split (mặc định 4)",
+    )
+    p_eval.add_argument(
+        "--no-temporal-check",
+        action="store_true",
+        help="Tắt kiểm tra thứ tự thời gian giữa các split",
+    )
+    p_eval.add_argument("--json", action="store_true", help="Xuất định dạng JSON")
+
     return parser
 
 
@@ -467,5 +520,7 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_demo(args)
     if args.command == "migrate-legacy-log":
         return _cmd_migrate_legacy(args)
+    if args.command == "evaluate":
+        return _cmd_evaluate(args)
     parser.print_help()
     return EXIT_CONFIG_ERROR

@@ -18,11 +18,12 @@ import hashlib
 import math
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Protocol, runtime_checkable
 
 import numpy as np
 from PIL import Image
 
+from .calibration import SplitConformalClassifier, apply_temperature_scaling
 from .config import MLConfig
 
 EXPECTED_H5_MAGIC = b"\x89HDF\r\n\x1a\n"
@@ -54,6 +55,17 @@ class MLStartupError(RuntimeError):
     """Raised when require_ml=True and ML prerequisites are unavailable."""
 
 
+@runtime_checkable
+class ModelBackend(Protocol):
+    """Pluggable ML inference backend protocol (Keras HDF5, ONNX Runtime, or custom)."""
+
+    name: str
+
+    def validate_model_file(self, model_path: str | Path) -> tuple[bool, str, str | None]: ...
+
+    def load(self, model_path: str) -> tuple[Callable[[np.ndarray], np.ndarray], dict[str, Any]]: ...
+
+
 @dataclass(frozen=True)
 class MLResult:
     ml_status: str  # DISABLED | UNAVAILABLE | OBSERVED | ABSTAIN | ERROR
@@ -65,6 +77,8 @@ class MLResult:
     predicted_label_hint: str | None = None
     detail: str | None = None
     input_stats: dict[str, Any] | None = None
+    temperature: float | None = None
+    conformal_set: list[int] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -77,6 +91,8 @@ class MLResult:
             "predicted_label_hint": self.predicted_label_hint,
             "detail": self.detail,
             "input_stats": self.input_stats,
+            "temperature": self.temperature,
+            "conformal_set": self.conformal_set,
         }
 
 
@@ -184,7 +200,11 @@ def evaluate_raw_logits(
             input_stats=input_stats,
         )
 
-    probs = stable_softmax(vec)
+    temp_used = float(getattr(config, "temperature", 1.0))
+    if not math.isclose(temp_used, 1.0, rel_tol=1e-9, abs_tol=1e-9):
+        probs = apply_temperature_scaling(vec, temp_used)
+    else:
+        probs = stable_softmax(vec)
     if not np.all(np.isfinite(probs)) or not math.isclose(
         float(np.sum(probs)), 1.0, rel_tol=1e-5, abs_tol=1e-5
     ):
@@ -214,7 +234,36 @@ def evaluate_raw_logits(
             predicted_label_hint=None,
             detail=f"Top logits tied across indices {tied_indices}",
             input_stats=input_stats,
+            temperature=temp_used,
         )
+
+    conformal_set: list[int] | None = None
+    conformal_reason: str | None = None
+    conformal_qhat = getattr(config, "conformal_qhat", None)
+    if conformal_qhat is not None:
+        conformal = SplitConformalClassifier(
+            alpha=float(getattr(config, "conformal_alpha", 0.05)),
+            qhat=float(conformal_qhat),
+        )
+        conformal_set, conf_abstain, conformal_reason = conformal.classify_with_abstention(probs)
+        if conf_abstain and conformal_reason is not None:
+            hint_for_abstain = config.class_labels.get(argmax_idx)
+            return MLResult(
+                ml_status="ABSTAIN",
+                reason_codes=[conformal_reason, *reasons],
+                ml_voting=False,
+                raw_logits=raw_list,
+                softmax_probs=prob_list,
+                argmax_index=argmax_idx,
+                predicted_label_hint=hint_for_abstain,
+                detail=(
+                    f"Conformal prediction set {conformal_set} triggered abstention "
+                    f"({conformal_reason}, qhat={conformal_qhat})"
+                ),
+                input_stats=input_stats,
+                temperature=temp_used,
+                conformal_set=conformal_set,
+            )
 
     if argmax_idx not in config.class_labels:
         return MLResult(
@@ -230,6 +279,8 @@ def evaluate_raw_logits(
                 "full-vector softmax preserved without slicing"
             ),
             input_stats=input_stats,
+            temperature=temp_used,
+            conformal_set=conformal_set,
         )
 
     hint = config.class_labels[argmax_idx]
@@ -247,6 +298,8 @@ def evaluate_raw_logits(
                 "abstaining from voting until labels and calibration are verified"
             ),
             input_stats=input_stats,
+            temperature=temp_used,
+            conformal_set=conformal_set,
         )
 
     return MLResult(
@@ -259,6 +312,8 @@ def evaluate_raw_logits(
         predicted_label_hint=hint,
         detail="Observed in non-voting mode",
         input_stats=input_stats,
+        temperature=temp_used,
+        conformal_set=conformal_set,
     )
 
 
@@ -353,6 +408,57 @@ def _default_tf_loader(model_path: str) -> tuple[Callable[[np.ndarray], np.ndarr
     return predict_fn, meta
 
 
+class KerasH5Backend:
+    """Default legacy Keras HDF5 backend with strict pre-load layer allowlist checks."""
+
+    name = "keras_h5"
+
+    def validate_model_file(self, model_path: str | Path) -> tuple[bool, str, str | None]:
+        ok, hdr_reason = verify_h5_header(model_path)
+        if not ok:
+            return False, hdr_reason, f"Model file check failed: {model_path}"
+        return verify_h5_layer_allowlist(model_path)
+
+    def load(self, model_path: str) -> tuple[Callable[[np.ndarray], np.ndarray], dict[str, Any]]:
+        return _default_tf_loader(model_path)
+
+
+class ONNXModelBackend:
+    """Optional lazy-loading ONNX Runtime backend (requires extra: pip install .[onnx])."""
+
+    name = "onnx"
+
+    def validate_model_file(self, model_path: str | Path) -> tuple[bool, str, str | None]:
+        p = Path(model_path)
+        if not p.exists():
+            return False, "ML_MODEL_FILE_MISSING", f"ONNX model file missing: {p}"
+        if not p.is_file():
+            return False, "ML_MODEL_NOT_A_FILE", f"ONNX model path is not a file: {p}"
+        return True, "OK", None
+
+    def load(self, model_path: str) -> tuple[Callable[[np.ndarray], np.ndarray], dict[str, Any]]:
+        import onnxruntime as ort  # type: ignore[import-not-found]
+
+        session = ort.InferenceSession(model_path, providers=["CPUExecutionProvider"])
+        input_name = session.get_inputs()[0].name
+        input_shape = session.get_inputs()[0].shape
+        output_shape = session.get_outputs()[0].shape
+
+        def predict_fn(tensor: np.ndarray) -> np.ndarray:
+            out = session.run(None, {input_name: tensor.astype(np.float32)})
+            return np.asarray(out[0])
+
+        meta = {
+            "loader": "onnxruntime",
+            "onnxruntime_version": getattr(ort, "__version__", "unknown"),
+            "input_name": input_name,
+            "input_shape": [None if not isinstance(d, int) else d for d in input_shape],
+            "output_shape": [None if not isinstance(d, int) else d for d in output_shape],
+            "providers": session.get_providers(),
+        }
+        return predict_fn, meta
+
+
 class MLAdapter:
     """Lazy-loading, observation-only ML inference adapter."""
 
@@ -361,9 +467,16 @@ class MLAdapter:
         config: MLConfig,
         *,
         loader_fn: Callable[[str], tuple[Callable[[np.ndarray], np.ndarray], dict[str, Any]]] | None = None,
+        backend: ModelBackend | None = None,
     ) -> None:
         self.config = config
-        self._loader_fn = loader_fn or _default_tf_loader
+        if backend is not None:
+            self._backend: ModelBackend = backend
+        elif getattr(config, "backend", "keras_h5") == "onnx":
+            self._backend = ONNXModelBackend()
+        else:
+            self._backend = KerasH5Backend()
+        self._loader_fn = loader_fn
         self._predict_fn: Callable[[np.ndarray], np.ndarray] | None = None
         self._load_error_code: str | None = None
         self._load_error_detail: str | None = None
@@ -415,11 +528,25 @@ class MLAdapter:
             self._load_error_detail = "ml.model_path is not configured"
             return
 
-        ok, hdr_reason = verify_h5_header(self.config.model_path)
-        if not ok:
-            self._load_error_code = hdr_reason
-            self._load_error_detail = f"Model file check failed: {self.config.model_path}"
-            return
+        if self._loader_fn is not None:
+            # Custom loader_fn path (used by tests & custom harnesses): keep HDF5 header check.
+            ok, hdr_reason = verify_h5_header(self.config.model_path)
+            if not ok:
+                self._load_error_code = hdr_reason
+                self._load_error_detail = f"Model file check failed: {self.config.model_path}"
+                return
+        elif isinstance(self._backend, KerasH5Backend):
+            ok, hdr_reason = verify_h5_header(self.config.model_path)
+            if not ok:
+                self._load_error_code = hdr_reason
+                self._load_error_detail = f"Model file check failed: {self.config.model_path}"
+                return
+        else:
+            ok, b_code, b_detail = self._backend.validate_model_file(self.config.model_path)
+            if not ok:
+                self._load_error_code = b_code
+                self._load_error_detail = b_detail
+                return
 
         if self.config.expected_sha256:
             actual = compute_file_sha256(self.config.model_path)
@@ -430,7 +557,7 @@ class MLAdapter:
                 )
                 return
 
-        if self._loader_fn is _default_tf_loader:
+        if self._loader_fn is None and isinstance(self._backend, KerasH5Backend):
             safe_ok, safe_code, safe_detail = verify_h5_layer_allowlist(self.config.model_path)
             if not safe_ok:
                 self._load_error_code = safe_code
@@ -438,10 +565,13 @@ class MLAdapter:
                 return
 
         try:
-            self._predict_fn, self.model_meta = self._loader_fn(self.config.model_path)
+            if self._loader_fn is not None:
+                self._predict_fn, self.model_meta = self._loader_fn(self.config.model_path)
+            else:
+                self._predict_fn, self.model_meta = self._backend.load(self.config.model_path)
         except ImportError as exc:
             self._load_error_code = "ML_DEPENDENCY_MISSING"
-            self._load_error_detail = f"TensorFlow/Keras not installed: {exc}"
+            self._load_error_detail = f"ML runtime dependency not installed for backend '{self._backend.name}': {exc}"
         except Exception as exc:
             self._load_error_code = "ML_MODEL_LOAD_FAILED"
             self._load_error_detail = f"Failed to load model safely: {exc}"

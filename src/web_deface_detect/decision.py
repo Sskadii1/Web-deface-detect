@@ -60,6 +60,12 @@ def compute_stable_signature(verdict: str, reason_codes: list[str], metrics: Dif
             parts.extend(f"script:{x}" for x in metrics.added_scripts[:5])
         if metrics.important_links_changed:
             parts.extend(f"implink:{x}" for x in metrics.important_links_changed[:5])
+        if metrics.added_inline_script_hashes:
+            parts.extend(f"inlinescript:{x}" for x in metrics.added_inline_script_hashes[:5])
+        if metrics.added_form_actions:
+            parts.extend(f"formaction:{x}" for x in metrics.added_form_actions[:5])
+        if metrics.sri_removed_scripts:
+            parts.extend(f"sriremoved:{x}" for x in metrics.sri_removed_scripts[:5])
         if metrics.title_changed:
             parts.append(f"title:{metrics.diff_summary.get('title_after', '')[:80]}")
     raw = "|".join(parts).encode("utf-8")
@@ -167,6 +173,22 @@ def evaluate_diff(
         supply_chain_reasons.append("NEW_SCRIPT_SRC_ADDED")
     if metrics.important_links_changed:
         supply_chain_reasons.append("IMPORTANT_LINK_CHANGED")
+    if metrics.added_inline_script_hashes:
+        supply_chain_reasons.append("INLINE_SCRIPT_ADDED")
+    if metrics.added_form_actions:
+        supply_chain_reasons.append("FORM_ACTION_CHANGED")
+    if metrics.sri_removed_scripts:
+        supply_chain_reasons.append("SCRIPT_SRI_REMOVED")
+    if metrics.degraded_security_headers:
+        supply_chain_reasons.append("SECURITY_HEADER_DEGRADED")
+
+    plugin_info_reasons: list[str] = []
+    for finding in metrics.plugin_findings:
+        if finding.severity in {"HIGH", "MEDIUM"}:
+            if finding.reason_code not in supply_chain_reasons:
+                supply_chain_reasons.append(finding.reason_code)
+        elif finding.reason_code not in plugin_info_reasons and finding.reason_code not in supply_chain_reasons:
+            plugin_info_reasons.append(finding.reason_code)
 
     if metrics.title_changed:
         reasons.append("TITLE_CHANGED")
@@ -187,6 +209,7 @@ def evaluate_diff(
     if metrics.defacement_keyword_hits_added:
         reasons.append("DEFACEMENT_KEYWORD_IN_ADDED_TEXT")
     reasons.extend(supply_chain_reasons)
+    reasons.extend(r for r in plugin_info_reasons if r not in reasons)
     reasons.extend(r for r in missing_coverage if r not in reasons)
 
     # Pure UNCHANGED check (requires full coverage & zero changes on main/text/links/below-fold)
@@ -199,6 +222,7 @@ def evaluate_diff(
         or metrics.title_changed
         or below_fold_changed
         or bool(supply_chain_reasons)
+        or bool(plugin_info_reasons)
         or metrics.mask_cap_exceeded
         or bool(missing_coverage)
     )

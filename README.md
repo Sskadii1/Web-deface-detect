@@ -21,7 +21,8 @@ A modular, CPU-friendly website change and **suspected defacement** monitoring t
 - **Hardened Headless Capture (Playwright Chromium)**: Fresh browser context per scan, `chromium_sandbox=True` (no `--no-sandbox`), TLS verification enforced (`ignore_https_errors=false`), downloads disabled, fixed `1280×720` viewport, bounded full-page capture, and per-scan timeouts (`30s` default).
 - **Pre-Connection Network Policy**: Permits only `http`/`https`, forbids userinfo, blocks private/loopback/link-local/metadata IPv4 & IPv6 (including IPv4-mapped IPv6), and intercepts every main-frame navigation, multi-hop `3xx` redirect, iframe, and subresource via `route.fetch(max_redirects=0)` before following.
 - **Versioned Baseline Governance**: Draft → review → explicit approval by ID (with approver identity, UTC timestamp, reason, render profile hash, and SHA-256 verification). Rejects approving failed drafts, missing images, or mismatched hashes. Supports audited rollback to previously approved `ARCHIVED` baselines (`baseline_history`). Never auto-learns from the first scan.
-- **Multi-Signal Decision Engine**: Separates `capture_status`, `content_verdict` (`NEEDS_BASELINE`, `UNCHANGED`, `CHANGED`, `REVIEW`, `SUSPECTED_DEFACEMENT`, `INCONCLUSIVE`), `ml_status`, and incident state (`CONTENT`, `AVAILABILITY`, `POLICY`). Evaluates viewport/below-fold SSIM, perceptual dHash, pixel diff ratio, title, full & main visible text, normalized DOM skeleton, external links, scripts, iframes, and configured internal `important_link_patterns`.
+- **Multi-Signal Decision Engine**: Separates `capture_status`, `content_verdict` (`NEEDS_BASELINE`, `UNCHANGED`, `CHANGED`, `REVIEW`, `SUSPECTED_DEFACEMENT`, `INCONCLUSIVE`), `ml_status`, and incident state (`CONTENT`, `AVAILABILITY`, `POLICY`). Evaluates viewport/below-fold SSIM, 3-scale **MS-SSIM**, RGB **color JSD**, perceptual dHash, pixel diff ratio, title, full & main visible text, **64-bit Charikar SimHash**, word **3-shingle Jaccard**, normalized DOM skeleton, **DOM $(p, q)$-gram distance**, external links, scripts, iframes, inline script SHA-256 hashes, form actions, Subresource Integrity (SRI) drift, security header degradation (`CSP`/`HSTS`/`XFO`), and configured `important_link_patterns`.
+- **Extensible Detector Plugins & Model Backends**: Register custom `SignalDetector` plugins programmatically or via Python entry points (`web_deface_detect.detectors`), and swap inference backends via `ModelBackend` (`KerasH5Backend` or optional lazy-loaded `ONNXModelBackend`). Includes pure-NumPy temperature scaling, ECE, and split conformal prediction with abstention. See [docs/research-architecture.md](docs/research-architecture.md).
 - **Confirmation Re-Capture & Coverage Tracking**: Multi-signal takeover candidates trigger a confirmation re-capture. Disagreements or failed re-captures preserve both observations (distinct IDs, HTTP status, timestamps, and initial diff) and never report `UNCHANGED`. Missing or truncated below-the-fold coverage is explicitly marked `VIEWPORT_ONLY` / `BELOW_FOLD_UNCHECKED`.
 - **Transactional Alerting & Incident Lifecycle**: Single atomic SQLite transaction (`isolation_level=None`) wraps incident transitions, scan records, `scan_events` (stable `event_id` per transition), and `alert_outbox`. External I/O (HTML report, JSONL, console, webhook) runs strictly post-commit with restart replay. Enforces strict recovery hysteresis (**2 consecutive fully clean `UNCHANGED` scans** on the same baseline with complete coverage).
 - **Safe Evidence & Alerting**: Atomic UUID-named artifact writes (`tmp + fsync + os.replace`), query/token/cookie redaction, static HTML reports with strict CSP (`default-src 'none'`), and optional HTTPS webhook delivery (disabled by default, TLS verified, `Idempotency-Key`, HMAC-SHA256 secret from environment, claim locking, permanent `4xx` dead-lettering).
@@ -94,7 +95,7 @@ The demo spins up fictional local fixture sites (`site-a`, `site-b`), executes b
 
 ### 4. Optional Isolated ML Verification Environment
 
-Only needed if you want to inspect and run deterministic inference checks against a trusted, hash-verified `final_model.h5`:
+Only needed if you want to inspect and run deterministic inference checks against a trusted, hash-verified `final_model.h5` (or install the optional ONNX Runtime extra with `pip install -e ".[onnx]"`):
 
 ```bash
 python3.12 -m venv .venv-ml
@@ -140,7 +141,29 @@ python checker.py watch --config config.yaml
 # 7. Export a static HTML report for the latest scan
 python checker.py report --config config.yaml --target example-portal --output latest_report.html
 python checker.py report --config config.yaml --target example-portal --relative-images --output latest_report.html
+
+# 8. Evaluate a labeled site-disjoint manifest (leakage checks, ECE, conformal coverage)
+python checker.py evaluate --manifest dataset_manifest.json --output eval_report.json --json
 ```
+
+### Extending With Custom Detectors
+
+```python
+from web_deface_detect.detectors import DetectorRegistry, SignalFinding
+
+class BrandKeywordDetector:
+    name = "brand_keyword"
+
+    def detect(self, ctx):
+        if "unauthorized-mirror" in ctx.current_snapshot.visible_text.lower():
+            return [SignalFinding(detector=self.name, reason_code="MIRROR_KEYWORD", severity="HIGH")]
+        return []
+
+registry = DetectorRegistry()
+registry.register(BrandKeywordDetector())
+```
+
+Third-party packages can also expose detectors under the `web_deface_detect.detectors` entry-point group. See [docs/research-architecture.md](docs/research-architecture.md) for mathematical details and plugin authoring instructions.
 
 ### Migrating Legacy Logs
 
@@ -299,4 +322,4 @@ Full verification matrix and known limitations: [docs/verification.md](docs/veri
 - **`chromium_sandbox must remain true` / Chromium fails inside Docker**: Run as the non-root `monitor` user (`10001:10001`) with default seccomp/userns support instead of disabling the sandbox.
 - **`POLICY_BLOCKED` / `BLOCKED_LOOPBACK_IP`**: Default SSRF protection. Loopback allowances exist only for isolated tests/demos via the `WEB_DEFACE_TEST_ALLOW_ENDPOINTS` environment variable (literal loopback `host:port` only; never read from `config.yaml`).
 - **`NEEDS_BASELINE` after changing viewport or color scheme**: Baselines are bound to `render_profile_hash`. Capture and approve a new baseline for the updated render profile.
-- **Additional documentation**: [docs/model-card.md](docs/model-card.md) · [docs/verification.md](docs/verification.md)
+- **Additional documentation**: [docs/research-architecture.md](docs/research-architecture.md) · [docs/model-card.md](docs/model-card.md) · [docs/verification.md](docs/verification.md)

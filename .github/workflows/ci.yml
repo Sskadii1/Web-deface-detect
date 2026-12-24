@@ -27,6 +27,25 @@ jobs:
           python checker.py doctor --json
       - name: Run unit & integration tests
         run: pytest -m "not e2e and not real_ml" -v
+      - name: Configure narrow AppArmor userns profile for Playwright Chromium
+        if: runner.os == 'Linux'
+        run: |
+          if [ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)" = "1" ] && command -v apparmor_parser >/dev/null 2>&1; then
+            CHROME_BIN="$(python -c 'from playwright.sync_api import sync_playwright; p = sync_playwright().start(); print(p.chromium.executable_path); p.stop()')"
+            echo "Playwright Chromium binary: $CHROME_BIN"
+            if [ -n "$CHROME_BIN" ] && [ -x "$CHROME_BIN" ]; then
+              sudo tee /etc/apparmor.d/playwright-chromium-ci >/dev/null <<EOF
+          abi <abi/4.0>,
+          include <tunables/global>
+
+          profile playwright_chromium_ci "$CHROME_BIN" flags=(unconfined) {
+            userns,
+            include if exists <local/playwright-chromium-ci>
+          }
+          EOF
+              sudo apparmor_parser -r /etc/apparmor.d/playwright-chromium-ci
+            fi
+          fi
       - name: Run local Chromium E2E tests
         run: pytest -m e2e -v
 

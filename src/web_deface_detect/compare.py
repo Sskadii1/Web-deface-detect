@@ -13,6 +13,15 @@ import numpy as np
 from bs4 import BeautifulSoup
 from PIL import Image, ImageDraw
 
+from .detectors.base import DetectorContext, DetectorRegistry, SignalFinding
+from .detectors.dom_pqgram import compute_pqgram_similarity
+from .detectors.supply_chain import compare_supply_chain
+from .detectors.text_simhash import (
+    compute_shingle_jaccard,
+    compute_simhash,
+    simhash_similarity,
+)
+from .detectors.visual_msssim import compute_color_histogram_jsd, compute_msssim
 from .network_policy import host_matches_allowlist, redact_url
 
 SUSPICIOUS_DEFACE_KEYWORDS = re.compile(
@@ -44,6 +53,11 @@ class PageSnapshot:
     full_page_truncated: bool = False
     full_page_height: int = 0
     viewport_height: int = 0
+    dom_pqgrams: tuple[str, ...] = ()
+    inline_script_hashes: tuple[str, ...] = ()
+    form_actions: tuple[str, ...] = ()
+    script_sri: tuple[tuple[str, str], ...] = ()
+    security_headers: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -71,11 +85,23 @@ class DiffMetrics:
     important_links_changed: tuple[str, ...] = ()
     compared_scope: str = "FULL_PAGE"  # FULL_PAGE | VIEWPORT_ONLY
     missing_coverage_reasons: tuple[str, ...] = ()
+    ms_ssim: float | None = None
+    color_jsd: float | None = None
+    dom_pqgram_similarity: float | None = None
+    text_simhash_similarity: float | None = None
+    text_shingle_jaccard: float | None = None
+    added_inline_script_hashes: tuple[str, ...] = ()
+    added_form_actions: tuple[str, ...] = ()
+    sri_removed_scripts: tuple[str, ...] = ()
+    degraded_security_headers: tuple[str, ...] = ()
+    plugin_findings: tuple[SignalFinding, ...] = ()
     diff_summary: dict[str, Any] = field(default_factory=dict)
 
     def to_scores_dict(self) -> dict[str, Any]:
         return {
             "viewport_ssim": round(self.viewport_ssim, 6),
+            "ms_ssim": round(self.ms_ssim, 6) if self.ms_ssim is not None else None,
+            "color_jsd": round(self.color_jsd, 6) if self.color_jsd is not None else None,
             "below_fold_ssim": (
                 round(self.below_fold_ssim, 6)
                 if self.below_fold_ssim is not None
@@ -91,11 +117,31 @@ class DiffMetrics:
             "masked_area_ratio": round(self.masked_area_ratio, 6),
             "text_similarity": round(self.text_similarity, 6),
             "main_text_similarity": round(self.main_text_similarity, 6),
+            "text_simhash_similarity": (
+                round(self.text_simhash_similarity, 6)
+                if self.text_simhash_similarity is not None
+                else None
+            ),
+            "text_shingle_jaccard": (
+                round(self.text_shingle_jaccard, 6)
+                if self.text_shingle_jaccard is not None
+                else None
+            ),
             "dom_similarity": round(self.dom_similarity, 6),
+            "dom_pqgram_similarity": (
+                round(self.dom_pqgram_similarity, 6)
+                if self.dom_pqgram_similarity is not None
+                else None
+            ),
             "added_external_links_count": len(self.added_external_links),
             "added_scripts_count": len(self.added_scripts),
             "added_iframes_count": len(self.added_iframes),
+            "added_inline_scripts_count": len(self.added_inline_script_hashes),
+            "added_form_actions_count": len(self.added_form_actions),
+            "sri_removed_scripts_count": len(self.sri_removed_scripts),
+            "degraded_security_headers_count": len(self.degraded_security_headers),
             "important_links_changed_count": len(self.important_links_changed),
+            "plugin_findings_count": len(self.plugin_findings),
             "compared_scope": self.compared_scope,
             "title_changed": self.title_changed,
             "below_fold_change_detected": self.below_fold_change_detected,
@@ -343,6 +389,7 @@ def compare_snapshots(
     important_link_patterns: tuple[str, ...] = (),
     current_capture_reason_codes: tuple[str, ...] = (),
     diff_output_path: str | Path | None = None,
+    detector_registry: DetectorRegistry | None = None,
 ) -> DiffMetrics:
     """Compare baseline and current captures across visual, text, DOM, and resource signals."""
     with Image.open(baseline_viewport_path) as b_vp_raw, Image.open(current_viewport_path) as c_vp_raw:
@@ -372,6 +419,10 @@ def compare_snapshots(
     b_rgb = np.asarray(b_vp, dtype=np.uint8)
     c_rgb = np.asarray(c_vp, dtype=np.uint8)
     effective_mask = np.zeros((h, w), dtype=bool) if mask_cap_exceeded else vp_mask
+    ms_ssim_val = compute_msssim(b_rgb, c_rgb, mask=None if mask_cap_exceeded else vp_mask)
+    color_jsd_val = compute_color_histogram_jsd(
+        b_rgb, c_rgb, mask=None if mask_cap_exceeded else vp_mask
+    )
     changed_ratio, changed_regions, changed_mask = _changed_regions_and_ratio(
         b_rgb, c_rgb, effective_mask
     )
@@ -435,6 +486,32 @@ def compare_snapshots(
         current_snapshot.main_text or current_snapshot.visible_text,
     )
     dom_sim = sequence_similarity(baseline_snapshot.dom_signature, current_snapshot.dom_signature)
+    dom_pqgram_sim: float | None = None
+    if baseline_snapshot.dom_pqgrams or current_snapshot.dom_pqgrams:
+        dom_pqgram_sim = compute_pqgram_similarity(
+            baseline_snapshot.dom_pqgrams,
+            current_snapshot.dom_pqgrams,
+        )
+
+    base_sh = compute_simhash(baseline_snapshot.visible_text)
+    curr_sh = compute_simhash(current_snapshot.visible_text)
+    text_simhash_sim = simhash_similarity(base_sh, curr_sh)
+    text_shingle_jacc = compute_shingle_jaccard(
+        baseline_snapshot.visible_text,
+        current_snapshot.visible_text,
+    )
+
+    sc_diff = compare_supply_chain(baseline_snapshot, current_snapshot)
+    plugin_findings: tuple[SignalFinding, ...] = ()
+    if detector_registry is not None:
+        det_ctx = DetectorContext(
+            baseline_snapshot=baseline_snapshot,
+            current_snapshot=current_snapshot,
+            baseline_viewport_rgb=b_rgb,
+            current_viewport_rgb=c_rgb,
+            viewport_mask=effective_mask,
+        )
+        plugin_findings = tuple(detector_registry.run_all(det_ctx))
 
     base_links = set(baseline_snapshot.links)
     curr_links = set(current_snapshot.links)
@@ -477,6 +554,16 @@ def compare_snapshots(
         "added_links": list(added_links[:15]),
         "removed_links": list(removed_links[:15]),
         "important_links_changed": list(important_links_changed[:15]),
+        "added_inline_script_hashes": list(sc_diff.added_inline_script_hashes[:15]),
+        "added_form_actions": list(sc_diff.added_form_actions[:15]),
+        "sri_removed_scripts": list(sc_diff.sri_removed_scripts[:15]),
+        "degraded_security_headers": list(sc_diff.degraded_security_headers),
+        "ms_ssim": round(ms_ssim_val, 6),
+        "color_jsd": round(color_jsd_val, 6),
+        "dom_pqgram_similarity": round(dom_pqgram_sim, 6) if dom_pqgram_sim is not None else None,
+        "text_simhash_similarity": round(text_simhash_sim, 6),
+        "text_shingle_jaccard": round(text_shingle_jacc, 6),
+        "plugin_findings": [f.to_dict() for f in plugin_findings],
         "compared_scope": compared_scope,
         "missing_coverage_reasons": missing_coverage_reasons,
         "changed_regions_count": len(changed_regions),
@@ -510,5 +597,15 @@ def compare_snapshots(
         important_links_changed=important_links_changed,
         compared_scope=compared_scope,
         missing_coverage_reasons=tuple(missing_coverage_reasons),
+        ms_ssim=ms_ssim_val,
+        color_jsd=color_jsd_val,
+        dom_pqgram_similarity=dom_pqgram_sim,
+        text_simhash_similarity=text_simhash_sim,
+        text_shingle_jaccard=text_shingle_jacc,
+        added_inline_script_hashes=sc_diff.added_inline_script_hashes,
+        added_form_actions=sc_diff.added_form_actions,
+        sri_removed_scripts=sc_diff.sri_removed_scripts,
+        degraded_security_headers=sc_diff.degraded_security_headers,
+        plugin_findings=plugin_findings,
         diff_summary=diff_summary,
     )

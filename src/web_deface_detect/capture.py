@@ -14,6 +14,8 @@ from playwright.sync_api import sync_playwright
 
 from .compare import PageSnapshot, Rect, extract_dom_signature, is_external_url
 from .config import PolicyConfig, RenderConfig, TargetConfig
+from .detectors.dom_pqgram import extract_dom_pqgrams
+from .detectors.supply_chain import extract_security_headers, extract_supply_chain_artifacts
 from .evidence import atomic_write_bytes, random_evidence_path
 from .network_policy import (
     NetworkPolicyError,
@@ -569,6 +571,24 @@ def capture_target(
             scripts = tuple(sorted(set(str(u) for u in (extracted.get("scripts") or ()))))
             iframes = tuple(sorted(set(str(u) for u in (extracted.get("iframes") or ()))))
 
+            resp_headers: dict[str, Any] = {}
+            if response is not None:
+                try:
+                    raw_hdrs = response.all_headers()
+                    if isinstance(raw_hdrs, dict):
+                        resp_headers = raw_hdrs
+                except Exception:
+                    try:
+                        raw_hdrs = response.headers
+                        if isinstance(raw_hdrs, dict):
+                            resp_headers = raw_hdrs
+                    except Exception:
+                        resp_headers = {}
+
+            sc_artifacts = extract_supply_chain_artifacts(html_text, base_url=final_url)
+            sec_headers = extract_security_headers(resp_headers)
+            dom_pqgrams = extract_dom_pqgrams(html_text)
+
             snapshot = PageSnapshot(
                 title=title,
                 visible_text=visible_text,
@@ -583,6 +603,11 @@ def capture_target(
                 full_page_truncated=truncated,
                 full_page_height=cap_h,
                 viewport_height=render.viewport_height,
+                dom_pqgrams=dom_pqgrams,
+                inline_script_hashes=sc_artifacts.inline_script_hashes,
+                form_actions=sc_artifacts.form_actions,
+                script_sri=sc_artifacts.script_sri,
+                security_headers=sec_headers,
             )
 
             content_sha = hashlib.sha256(vp_bytes).hexdigest()

@@ -1,0 +1,81 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/Sskadii1/Web-deface-detect/docs/schemas/raw_corpus_manifest.schema.json",
+  "title": "Web-deface-detect Raw Unscored Corpus Manifest Schema",
+  "version": "1.0.0",
+  "description": "Schema for raw, unscored corpus manifests prior to inference, baseline scoring, or train/val/cal/test splitting. Does NOT require baseline_score or ml_logits.",
+  "type": "object",
+  "required": ["samples"],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": { "type": "string", "enum": ["1.0.0"] },
+    "description": { "type": "string" },
+    "metadata": {
+      "type": "object",
+      "properties": {
+        "usage_rights": { "type": "string" },
+        "content_normalization_rule": { "type": "string" },
+        "monitoring_windows": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/windowInterval" }
+        },
+        "outage_windows": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/windowInterval" }
+        }
+      }
+    },
+    "samples": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/rawSample" }
+    }
+  },
+  "$defs": {
+    "windowInterval": {
+      "type": "object",
+      "required": ["site_id", "start_utc", "end_utc"],
+      "additionalProperties": false,
+      "properties": {
+        "site_id": { "type": "string", "minLength": 1 },
+        "start_utc": { "type": "string", "format": "date-time" },
+        "end_utc": { "type": "string", "format": "date-time" }
+      }
+    },
+    "rawSample": {
+      "type": "object",
+      "required": ["sample_id", "site_id", "timestamp_utc", "capture_status", "raw_label"],
+      "properties": {
+        "sample_id": { "type": "string", "minLength": 1 },
+        "site_id": { "type": "string", "minLength": 1 },
+        "timestamp_utc": { "type": "string", "format": "date-time" },
+        "baseline_id": { "type": "string", "minLength": 1 },
+        "baseline_version": { "type": "integer", "minimum": 1 },
+        "baseline_approved_at_utc": { "type": "string", "format": "date-time" },
+        "capture_status": { "type": "string", "minLength": 1 },
+        "raw_label": {
+          "type": "string",
+          "enum": ["clean", "benign_change", "confirmed_defacement", "capture_error", "inconclusive", "unlabeled"]
+        },
+        "change_type": { "type": "string" },
+        "language": { "type": "string" },
+        "source": { "type": "string", "enum": ["synthetic", "authorized_real"] },
+        "usage_rights": { "type": "string" },
+        "reviewer_id_hash": { "type": "string" },
+        "label_evidence": { "type": "string" },
+        "template_group": { "type": "string" },
+        "incident_id": { "type": "string" },
+        "incident_started_at_utc": { "type": "string", "format": "date-time" },
+        "dhash": {
+          "oneOf": [
+            { "type": "string", "pattern": "^(0x)?[0-9a-fA-F]{1,16}$" },
+            { "type": "integer", "minimum": 0, "maximum": 18446744073709551615 }
+          ]
+        },
+        "image_path": { "type": "string", "minLength": 1 },
+        "content_path": { "type": "string", "minLength": 1 },
+        "content_sha256": { "type": "string", "pattern": "^[0-9a-fA-F]{64}$" },
+        "content_normalization_rule": { "type": "string" }
+      }
+    }
+  }
+}

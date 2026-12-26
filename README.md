@@ -151,15 +151,24 @@ python checker.py evaluate --manifest docs/examples/p5_demo_manifest.json --stri
 
 # 9. Replay local PNG + HTML/snapshot bundles offline through compare_snapshots + evaluate_diff
 python checker.py replay --manifest replay_bundle.json --ablation --output replay_report.json --json
+
+# 10. Evaluate real runtime lifecycle events (OPEN/UPDATE/RECOVERED) with UTC [start, end) monitoring windows
+python checker.py lifecycle --events data/events.jsonl --ground-truth gt.json --monitoring-windows windows.json --outages outages.json --json
+
+# 11. P6A offline raw corpus inventory, deterministic Protocol A/B split planning, and lock verification
+python checker.py dataset validate --manifest docs/examples/p6a_synthetic_raw_corpus.json --json
+python checker.py dataset split --manifest docs/examples/p6a_synthetic_raw_corpus.json --protocol protocol_b_new_sites --seed 42 --output split_plan.json --lock-output split_lock.json --json
+python checker.py dataset verify-lock --lock split_lock.json --manifest docs/examples/p6a_synthetic_raw_corpus.json --json
 ```
 
 > **Evaluation Contract Notes**:
 > - `baseline_score` must be finite and normalized in `[0, 1]`; binary `label` must be integer `0` or `1`.
 > - `pr_auc` reports **tie-aware step Average Precision** (`STEP_AVERAGE_PRECISION_TIE_AWARE`), invariant to row ordering inside tied scores.
 > - `ml_logits` in `evaluate` must be finite binary pairs `[clean, defaced]` across all evaluated rows. The unmapped 5-output `final_model.h5` is **never** sliced to binary logits and remains observe-only.
-> - Use a separate `cal` split (`--strict`) to fit conformal quantile $\hat{q}$ after freezing temperature $T$ on `val`. `--strict` forbids `--no-temporal-check`, rejects single-class `val` splits, and reports `null` for missing per-mode telemetry.
+> - Use a separate `cal` split (`--strict`) to fit conformal quantile $\hat{q}$ after freezing temperature $T$ on `val`. `--strict` forbids `--no-temporal-check`, rejects single-class `val` splits, requires monitoring windows to match the exact test cohort, and reports `null` for missing per-mode telemetry.
+> - In `evaluate`, `operational_false_alerts_per_site_day` is **deprecated** (kept for backward compatibility); use `simulated_false_alerts_per_valid_site_day` for prediction-derived reports, and `checker.py lifecycle` for real operational metrics from runtime events.
 > - `hybrid` is a fused ranking score, not a calibrated probability; its `ece`, `conformal_coverage`, and `conformal_abstain_rate` are explicitly reported as `null` (`NOT_CALIBRATED`).
-> - Synthetic P6 template (no real data): [docs/examples/p6_manifest_template.json](docs/examples/p6_manifest_template.json). Real runtime lifecycle evaluation lives in `src/web_deface_detect/lifecycle_eval.py`.
+> - Raw unscored corpus schema & synthetic examples (no real data): [docs/schemas/raw_corpus_manifest.schema.json](docs/schemas/raw_corpus_manifest.schema.json), [docs/examples/p6a_synthetic_raw_corpus.json](docs/examples/p6a_synthetic_raw_corpus.json), and [docs/examples/p6_manifest_template.json](docs/examples/p6_manifest_template.json).
 
 ### Extending With Custom Detectors
 

@@ -12,10 +12,12 @@ from typing import Any
 from . import __version__
 from .alerts import convert_legacy_json_log
 from .config import AppConfig, ConfigError, TargetConfig, load_config
+from .dataset_prep import plan_corpus_split, validate_raw_corpus, verify_split_lock
 from .demo import run_demo
 from .engine import MonitorEngine
 from .eval_harness import LeakageError, evaluate_dataset
 from .evidence import check_free_space
+from .lifecycle_eval import evaluate_runtime_lifecycle, load_jsonl_events
 from .ml import MLAdapter, MLStartupError
 from .network_policy import NetworkPolicyError, load_test_allowance_from_env
 from .replay import replay_bundle
@@ -432,6 +434,77 @@ def _cmd_replay(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _cmd_lifecycle(args: argparse.Namespace) -> int:
+    try:
+        events = load_jsonl_events(args.events)
+        gt = json.loads(Path(args.ground_truth).read_text(encoding="utf-8")) if args.ground_truth else None
+        wins = (
+            json.loads(Path(args.monitoring_windows).read_text(encoding="utf-8"))
+            if args.monitoring_windows
+            else None
+        )
+        outages = json.loads(Path(args.outages).read_text(encoding="utf-8")) if args.outages else None
+        report = evaluate_runtime_lifecycle(
+            events,
+            ground_truth_incidents=gt,
+            monitoring_windows=wins,
+            outage_windows=outages,
+            incident_kind=args.kind,
+        )
+    except Exception as exc:
+        print(f"Lifecycle evaluation error: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+
+    if args.output:
+        out_path = Path(args.output)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
+
+    _print_output(report, as_json=args.json or not args.output)
+    return EXIT_OK
+
+
+def _cmd_dataset(args: argparse.Namespace) -> int:
+    try:
+        if args.dataset_action == "validate":
+            report = validate_raw_corpus(
+                args.manifest,
+                near_dup_max_distance=args.near_dup_distance,
+                min_sites_for_ci=args.min_sites_for_ci,
+            )
+            if args.output:
+                out_path = Path(args.output)
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                out_path.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
+            _print_output(report, as_json=args.json or not args.output)
+            return EXIT_OK
+
+        if args.dataset_action == "split":
+            plan, lock = plan_corpus_split(
+                args.manifest,
+                protocol=args.protocol,
+                seed=args.seed,
+                cutoff_utc=args.cutoff_utc,
+                near_dup_max_distance=args.near_dup_distance,
+                lock_output_path=args.lock_output,
+            )
+            if args.output:
+                out_path = Path(args.output)
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                out_path.write_text(json.dumps(plan, indent=2, ensure_ascii=False), encoding="utf-8")
+            _print_output(plan if not args.lock_output else {**plan, "lockfile_path": args.lock_output, "lock_sha256": lock["split_ids_sha256"]}, as_json=args.json or not args.output)
+            return EXIT_OK if plan["feasible"] else EXIT_CONFIG_ERROR
+
+        if args.dataset_action == "verify-lock":
+            res = verify_split_lock(args.lock, args.manifest)
+            _print_output(res, as_json=args.json or True)
+            return EXIT_OK if res["ok"] else EXIT_CONFIG_ERROR
+    except Exception as exc:
+        print(f"Dataset error: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    return EXIT_ERROR
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="checker.py",
@@ -555,6 +628,47 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_replay.add_argument("--json", action="store_true", help="Xuất định dạng JSON")
 
+    p_lc = sub.add_parser(
+        "lifecycle",
+        help="Đánh giá log vòng đời sự kiện runtime (OPEN/UPDATE/RECOVERED) offline",
+    )
+    p_lc.add_argument("--events", required=True, help="Đường dẫn tệp events.jsonl runtime")
+    p_lc.add_argument("--ground-truth", help="Đường dẫn tệp JSON danh sách sự cố có nhãn")
+    p_lc.add_argument("--monitoring-windows", help="Đường dẫn tệp JSON các khoảng giám sát UTC [start, end)")
+    p_lc.add_argument("--outages", help="Đường dẫn tệp JSON các khoảng mất giám sát UTC [start, end)")
+    p_lc.add_argument("--kind", default="CONTENT", help="Loại sự cố cần đánh giá (mặc định CONTENT)")
+    p_lc.add_argument("--output", "-o", help="Đường dẫn tệp báo cáo JSON đầu ra")
+    p_lc.add_argument("--json", action="store_true", help="Xuất định dạng JSON")
+
+    p_ds = sub.add_parser("dataset", help="Kiểm kê, xác thực và lập kế hoạch split corpus thô offline (P6A)")
+    ds_sub = p_ds.add_subparsers(dest="dataset_action", required=True)
+
+    p_ds_val = ds_sub.add_parser("validate", help="Kiểm kê và cách ly bản ghi không đủ điều kiện")
+    p_ds_val.add_argument("--manifest", required=True, help="Đường dẫn tệp corpus thô JSON/JSONL")
+    p_ds_val.add_argument("--near-dup-distance", type=int, default=4, help="Ngưỡng dHash near-duplicate")
+    p_ds_val.add_argument("--min-sites-for-ci", type=int, default=10, help="Ngưỡng site tối thiểu cho bootstrap CI")
+    p_ds_val.add_argument("--output", "-o", help="Đường dẫn tệp báo cáo JSON đầu ra")
+    p_ds_val.add_argument("--json", action="store_true", help="Xuất định dạng JSON")
+
+    p_ds_sp = ds_sub.add_parser("split", help="Lập kế hoạch split train/val/cal/test tất định (Protocol A/B)")
+    p_ds_sp.add_argument("--manifest", required=True, help="Đường dẫn tệp corpus thô JSON/JSONL")
+    p_ds_sp.add_argument(
+        "--protocol",
+        choices=("protocol_b_new_sites", "protocol_a_known_sites_future"),
+        default="protocol_b_new_sites",
+    )
+    p_ds_sp.add_argument("--seed", type=int, default=42, help="Seed tất định")
+    p_ds_sp.add_argument("--cutoff-utc", help="Chỉ lấy mẫu có timestamp_utc <= cutoff_utc")
+    p_ds_sp.add_argument("--near-dup-distance", type=int, default=4, help="Ngưỡng dHash near-duplicate")
+    p_ds_sp.add_argument("--output", "-o", help="Đường dẫn tệp split plan JSON đầu ra")
+    p_ds_sp.add_argument("--lock-output", help="Đường dẫn tệp lockfile JSON đầu ra")
+    p_ds_sp.add_argument("--json", action="store_true", help="Xuất định dạng JSON")
+
+    p_ds_vl = ds_sub.add_parser("verify-lock", help="Kiểm tra toàn vẹn split lockfile")
+    p_ds_vl.add_argument("--lock", required=True, help="Đường dẫn tệp lockfile JSON")
+    p_ds_vl.add_argument("--manifest", required=True, help="Đường dẫn tệp corpus thô JSON/JSONL")
+    p_ds_vl.add_argument("--json", action="store_true", help="Xuất định dạng JSON")
+
     return parser
 
 
@@ -582,5 +696,9 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_evaluate(args)
     if args.command == "replay":
         return _cmd_replay(args)
+    if args.command == "lifecycle":
+        return _cmd_lifecycle(args)
+    if args.command == "dataset":
+        return _cmd_dataset(args)
     parser.print_help()
     return EXIT_CONFIG_ERROR

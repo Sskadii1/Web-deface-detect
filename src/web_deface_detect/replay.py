@@ -365,15 +365,21 @@ def replay_bundle(
     records: list[dict[str, Any]] = []
     metrics_items: list[tuple[dict[str, Any], DiffMetrics, ThresholdsConfig]] = []
     artifact_hashes: dict[str, str] = {}
+    seen_sample_ids: set[str] = set()
     parity_mismatches = 0
     parity_checked = 0
     reason_code_checked = 0
     reason_code_mismatches = 0
+    full_parity_checked = 0
+    full_parity_mismatches = 0
 
     for idx, sample in enumerate(data["samples"]):
         if not isinstance(sample, dict):
             raise ValueError(f"samples[{idx}] must be an object")
         sample_id = str(sample.get("sample_id", f"replay_{idx}"))
+        if sample_id in seen_sample_ids:
+            raise ValueError(f"Duplicate sample_id in replay bundle: {sample_id!r}")
+        seen_sample_ids.add(sample_id)
         base_entry = sample.get("baseline") or {}
         curr_entry = sample.get("current") or {}
 
@@ -432,6 +438,13 @@ def replay_bundle(
             reason_match = sorted(set(decision.reason_codes)) == sorted(set(str(x) for x in expected_reasons))
             if not reason_match:
                 reason_code_mismatches += 1
+        elif expected_reasons is not None:
+            raise ValueError(f"samples[{idx}].runtime_reason_codes must be a list of strings")
+
+        if parity_match is not None and reason_match is not None:
+            full_parity_checked += 1
+            if not (parity_match and reason_match):
+                full_parity_mismatches += 1
 
         rec_out = {
             "sample_id": sample_id,
@@ -477,8 +490,26 @@ def replay_bundle(
             "all_matched": (
                 False if parity_mismatches else True if 0 < parity_checked == len(records) else None
             ),
+            "verdict_all_matched": (
+                False if parity_mismatches else True if 0 < parity_checked == len(records) else None
+            ),
             "reason_code_checked": reason_code_checked,
             "reason_code_mismatches": reason_code_mismatches,
+            "reason_code_unchecked": len(records) - reason_code_checked,
+            "reason_code_all_matched": (
+                False
+                if reason_code_mismatches
+                else True
+                if 0 < reason_code_checked == len(records)
+                else None
+            ),
+            "full_verdict_and_reasons_all_matched": (
+                False
+                if full_parity_mismatches
+                else True
+                if 0 < full_parity_checked == len(records)
+                else None
+            ),
         },
         "sample_count": len(records),
         "ablation": ablation,

@@ -24,7 +24,7 @@ from .calibration import (
     fit_temperature,
 )
 from .compare import compute_dhash, hamming_distance
-from .lifecycle_eval import compute_valid_site_days
+from .lifecycle_eval import monitoring_exposure
 
 EVAL_SCHEMA_VERSION = "2.0.0"
 SUPPORTED_MANIFEST_SCHEMA_VERSIONS: tuple[str, ...] = ("1.0.0", "1.1.0", "2.0.0", "2.1.0")
@@ -339,6 +339,17 @@ def validate_no_split_leakage(
         unseen = sorted(sites_by_split["test"] - prior)
         if unseen:
             raise ValueError(f"Protocol A requires a prior observation for each test site: {unseen[:10]}")
+        earliest: dict[str, datetime] = {}
+        for name in ("train", "val", "cal"):
+            for row in splits.get(name, ()):
+                observed = _parse_iso(row["timestamp_utc"])
+                if observed is not None:
+                    site = row["site_id"]
+                    earliest[site] = min(earliest.get(site, observed), observed)
+        for row in splits.get("test", ()):
+            observed = _parse_iso(row["timestamp_utc"])
+            if observed is None or earliest[row["site_id"]] >= observed:
+                raise ValueError("Protocol A requires a strictly earlier prior observation")
         protocol_a_site_history = {
             "test_sites_seen_in_train": sorted(sites_by_split["test"] & seen_in_train),
             "test_sites_first_seen_in_val_or_cal_only": sorted((sites_by_split["test"] & seen_in_val_cal) - seen_in_train),
@@ -959,7 +970,14 @@ def _evaluate_mode(
         "site_days": round(site_days, 6),
         "site_days_source": "sum_manifest" if all("site_days" in r for r in test_records) else "distinct_site_utc_date_proxy",
         "operational_valid_site_days": op_valid_days,
+        "operational_rate_source": "SIMULATED_FROM_PREDICTIONS_NOT_RUNTIME_EVENTS",
+        "simulated_false_alerts_per_valid_site_day": op_false_alerts,
         "operational_false_alerts_per_site_day": op_false_alerts,
+        "deprecated_fields": {
+            "operational_false_alerts_per_site_day": (
+                "DEPRECATED_USE_SIMULATED_FALSE_ALERTS_PER_VALID_SITE_DAY_OR_LIFECYCLE_EVAL"
+            )
+        },
         "operational_rate_reason": op_reason,
         "observation_window_hours": obs_window_hours,
         "false_positives_per_site_day": fp_per_site_day,
@@ -1101,10 +1119,18 @@ def evaluate_dataset(
         raise ValueError("Partial site_days column on test")
     site_days = _compute_site_days(test_recs)
     obs_window_hours = _compute_observation_window_hours(test_recs)
-    op_site_days_report = compute_valid_site_days(
+    op_site_days_report, exposure = monitoring_exposure(
         manifest_meta.get("monitoring_windows"),
         outage_windows=manifest_meta.get("outage_windows"),
     )
+
+    if strict and manifest_meta.get("monitoring_windows"):
+        if set(exposure) != {row["site_id"] for row in test_recs}:
+            raise ValueError("Monitoring sites must match the strict test cohort")
+        for row in test_recs:
+            observed = _parse_iso(row["timestamp_utc"])
+            if observed is None or not any(start <= observed < end for start, end in exposure[row["site_id"]]):
+                raise ValueError("Test observation outside effective monitoring coverage")
 
     modes: dict[str, Any] = {}
     modes["baseline_only"] = _evaluate_mode(

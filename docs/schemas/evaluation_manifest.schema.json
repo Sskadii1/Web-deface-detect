@@ -1,0 +1,130 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/Sskadii1/Web-deface-detect/docs/schemas/evaluation_manifest.schema.json",
+  "title": "Web-deface-detect Evaluation Manifest Schema",
+  "version": "2.0.0",
+  "description": "Versioned evaluation manifest supporting train/val/cal/test splits, Protocol A (known sites future) and Protocol B (unseen sites), strict binary [clean, defaced] logits, normalized [0, 1] baseline scores, incident causality fields, and per-mode telemetry. Unmapped 5-output HDF5 models must NOT be sliced to fit this binary schema.",
+  "type": "object",
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "enum": ["1.0.0", "1.1.0", "2.0.0"]
+    },
+    "protocol": {
+      "type": "string",
+      "enum": ["protocol_b_new_sites", "protocol_a_known_sites_future"],
+      "default": "protocol_b_new_sites"
+    },
+    "description": {
+      "type": "string"
+    },
+    "note": {
+      "type": "string"
+    },
+    "metadata": {
+      "type": "object"
+    },
+    "splits": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "train": { "$ref": "#/$defs/recordList" },
+        "val": { "$ref": "#/$defs/scoredRecordList" },
+        "cal": { "$ref": "#/$defs/recordList" },
+        "test": { "$ref": "#/$defs/scoredRecordList" }
+      }
+    }
+  },
+  "required": ["splits"],
+  "additionalProperties": false,
+  "$defs": {
+    "record": {
+      "type": "object",
+      "required": ["sample_id", "site_id", "timestamp_utc", "label"],
+      "anyOf": [
+        { "required": ["dhash"] },
+        { "required": ["image_path"] }
+      ],
+      "properties": {
+        "sample_id": { "type": "string", "minLength": 1 },
+        "site_id": { "type": "string", "minLength": 1 },
+        "timestamp_utc": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Must include explicit timezone offset or trailing Z."
+        },
+        "label": {
+          "type": "integer",
+          "enum": [0, 1],
+          "description": "0=clean, 1=defaced."
+        },
+        "dhash": {
+          "oneOf": [
+            { "type": "string", "pattern": "^(0x)?[0-9a-fA-F]{1,16}$" },
+            { "type": "integer", "minimum": 0, "maximum": 18446744073709551615 }
+          ]
+        },
+        "image_path": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Path to a readable image resolved relative to the manifest file directory."
+        },
+        "content_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-fA-F]{64}$"
+        },
+        "baseline_score": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 1.0,
+          "description": "Normalized anomaly score in [0, 1], higher means more suspicious."
+        },
+        "ml_logits": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "items": { "type": "number" },
+          "description": "Finite binary logits in strict [clean, defaced] order. Never slice 5-output unmapped H5 logits."
+        },
+        "incident_id": { "type": "string", "minLength": 1 },
+        "incident_started_at_utc": { "type": "string", "format": "date-time" },
+        "baseline_approved_at_utc": { "type": "string", "format": "date-time" },
+        "site_days": { "type": "number", "exclusiveMinimum": 0.0 },
+        "inconclusive": { "type": "boolean" },
+        "mode_inconclusive": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "baseline_only": { "type": "boolean" },
+            "ml_only": { "type": "boolean" },
+            "hybrid": { "type": "boolean" }
+          }
+        },
+        "detection_latency_ms": { "type": "number", "minimum": 0.0 },
+        "mode_latency_ms": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "baseline_only": { "type": "number", "minimum": 0.0 },
+            "ml_only": { "type": "number", "minimum": 0.0 },
+            "hybrid": { "type": "number", "minimum": 0.0 }
+          }
+        }
+      }
+    },
+    "scoredRecord": {
+      "allOf": [
+        { "$ref": "#/$defs/record" },
+        { "required": ["baseline_score"] }
+      ]
+    },
+    "recordList": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/record" }
+    },
+    "scoredRecordList": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/scoredRecord" }
+    }
+  }
+}

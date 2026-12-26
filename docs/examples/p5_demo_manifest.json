@@ -1,0 +1,123 @@
+{
+  "schema_version": "2.0.0",
+  "protocol": "protocol_b_new_sites",
+  "description": "Small purely synthetic illustrative manifest demonstrating train/val/cal/test splits, normalized [0,1] baseline scores, strict binary [clean, defaced] logits, incident causality timestamps, and per-mode latency. NOT real-world evidence.",
+  "splits": {
+    "train": [
+      {
+        "sample_id": "tr-001",
+        "site_id": "synth-train-a",
+        "timestamp_utc": "2026-01-01T08:00:00Z",
+        "baseline_approved_at_utc": "2026-01-01T00:00:00Z",
+        "dhash": "0000000000000001",
+        "label": 0,
+        "baseline_score": 0.05,
+        "ml_logits": [3.5, -3.5]
+      },
+      {
+        "sample_id": "tr-002",
+        "site_id": "synth-train-b",
+        "timestamp_utc": "2026-01-01T09:00:00Z",
+        "baseline_approved_at_utc": "2026-01-01T00:00:00Z",
+        "incident_id": "inc-tr-1",
+        "incident_started_at_utc": "2026-01-01T08:45:00Z",
+        "dhash": "ffff000000000001",
+        "label": 1,
+        "baseline_score": 0.92,
+        "ml_logits": [-3.2, 3.2]
+      }
+    ],
+    "val": [
+      {
+        "sample_id": "val-001",
+        "site_id": "synth-val-a",
+        "timestamp_utc": "2026-01-05T08:00:00Z",
+        "baseline_approved_at_utc": "2026-01-05T00:00:00Z",
+        "dhash": "0000ffff00000001",
+        "label": 0,
+        "baseline_score": 0.08,
+        "ml_logits": [4.0, -4.0]
+      },
+      {
+        "sample_id": "val-002",
+        "site_id": "synth-val-b",
+        "timestamp_utc": "2026-01-05T09:00:00Z",
+        "baseline_approved_at_utc": "2026-01-05T00:00:00Z",
+        "incident_id": "inc-val-1",
+        "incident_started_at_utc": "2026-01-05T08:50:00Z",
+        "dhash": "00000000ffff0001",
+        "label": 1,
+        "baseline_score": 0.89,
+        "ml_logits": [-3.8, 3.8]
+      }
+    ],
+    "cal": [
+      {
+        "sample_id": "cal-001",
+        "site_id": "synth-cal-a",
+        "timestamp_utc": "2026-01-10T08:00:00Z",
+        "baseline_approved_at_utc": "2026-01-10T00:00:00Z",
+        "dhash": "f0f0f0f000000001",
+        "label": 0,
+        "baseline_score": 0.10,
+        "ml_logits": [3.6, -3.6]
+      },
+      {
+        "sample_id": "cal-002",
+        "site_id": "synth-cal-b",
+        "timestamp_utc": "2026-01-10T09:00:00Z",
+        "baseline_approved_at_utc": "2026-01-10T00:00:00Z",
+        "incident_id": "inc-cal-1",
+        "incident_started_at_utc": "2026-01-10T08:40:00Z",
+        "dhash": "0f0f0f0f00000001",
+        "label": 1,
+        "baseline_score": 0.87,
+        "ml_logits": [-3.4, 3.4]
+      }
+    ],
+    "test": [
+      {
+        "sample_id": "test-001",
+        "site_id": "synth-test-a",
+        "timestamp_utc": "2026-01-15T08:00:00Z",
+        "baseline_approved_at_utc": "2026-01-15T00:00:00Z",
+        "dhash": "aaaa555500000001",
+        "label": 0,
+        "baseline_score": 0.06,
+        "ml_logits": [3.9, -3.9],
+        "mode_latency_ms": {
+          "baseline_only": 110.0,
+          "ml_only": 420.0,
+          "hybrid": 460.0
+        },
+        "mode_inconclusive": {
+          "baseline_only": false,
+          "ml_only": false,
+          "hybrid": false
+        }
+      },
+      {
+        "sample_id": "test-002",
+        "site_id": "synth-test-b",
+        "timestamp_utc": "2026-01-15T09:05:00Z",
+        "baseline_approved_at_utc": "2026-01-15T00:00:00Z",
+        "incident_id": "inc-test-1",
+        "incident_started_at_utc": "2026-01-15T09:00:00Z",
+        "dhash": "5555aaaa00000001",
+        "label": 1,
+        "baseline_score": 0.94,
+        "ml_logits": [-3.7, 3.7],
+        "mode_latency_ms": {
+          "baseline_only": 125.0,
+          "ml_only": 445.0,
+          "hybrid": 485.0
+        },
+        "mode_inconclusive": {
+          "baseline_only": false,
+          "ml_only": false,
+          "hybrid": false
+        }
+      }
+    ]
+  }
+}

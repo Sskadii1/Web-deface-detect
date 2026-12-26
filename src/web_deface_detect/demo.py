@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import shutil
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -28,10 +27,9 @@ from .storage import MonitorStore
 def run_demo(*, output_dir: str | Path | None = None, quiet: bool = False) -> dict[str, Any]:
     """Run the full P4 #2 demo sequence against isolated local fixtures with ML disabled."""
     if output_dir is not None:
-        workdir = Path(output_dir).resolve()
-        if workdir.exists():
-            shutil.rmtree(workdir)
-        workdir.mkdir(parents=True, exist_ok=True)
+        # Reserve a new directory atomically. Never remove operator data.
+        workdir = Path(output_dir).absolute()
+        workdir.mkdir(parents=True, exist_ok=False)
     else:
         workdir = Path(tempfile.mkdtemp(prefix="web_deface_demo_")).resolve()
 

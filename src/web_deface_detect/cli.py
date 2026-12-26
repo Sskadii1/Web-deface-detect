@@ -18,6 +18,7 @@ from .eval_harness import LeakageError, evaluate_dataset
 from .evidence import check_free_space
 from .ml import MLAdapter, MLStartupError
 from .network_policy import NetworkPolicyError, load_test_allowance_from_env
+from .replay import replay_bundle
 from .report import render_html_report
 from .scheduler import WatchScheduler, run_once_batch
 from .storage import BaselineError, MonitorStore
@@ -359,7 +360,11 @@ def _cmd_report(args: argparse.Namespace) -> int:
 
 
 def _cmd_demo(args: argparse.Namespace) -> int:
-    summary = run_demo(output_dir=args.output_dir, quiet=args.json)
+    try:
+        summary = run_demo(output_dir=args.output_dir, quiet=args.json)
+    except FileExistsError:
+        print("Demo output already exists. Choose a new directory or omit --output-dir.", file=sys.stderr)
+        return EXIT_CONFIG_ERROR
     if args.json:
         _print_output(summary, as_json=True)
     return EXIT_OK
@@ -378,12 +383,17 @@ def _cmd_evaluate(args: argparse.Namespace) -> int:
             alpha=args.alpha,
             near_dup_max_distance=args.near_dup_distance,
             enforce_temporal=not args.no_temporal_check,
+            hybrid_ml_weight=args.hybrid_ml_weight,
+            strict=args.strict,
+            protocol=args.protocol,
         )
     except LeakageError as exc:
         err_payload = {
             "error": exc.reason_code,
             "message": str(exc),
             "details": exc.details,
+            "checked_samples": exc.checked_samples,
+            "rejected_samples": exc.rejected_samples,
         }
         if args.json:
             _print_output(err_payload, as_json=True)
@@ -392,6 +402,25 @@ def _cmd_evaluate(args: argparse.Namespace) -> int:
         return EXIT_CONFIG_ERROR
     except Exception as exc:
         print(f"Evaluation error: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+
+    if args.output:
+        out_path = Path(args.output)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
+
+    _print_output(report, as_json=args.json or not args.output)
+    return EXIT_OK
+
+
+def _cmd_replay(args: argparse.Namespace) -> int:
+    try:
+        report = replay_bundle(
+            args.manifest,
+            include_ablation=args.ablation,
+        )
+    except Exception as exc:
+        print(f"Replay error: {exc}", file=sys.stderr)
         return EXIT_ERROR
 
     if args.output:
@@ -495,7 +524,36 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Tắt kiểm tra thứ tự thời gian giữa các split",
     )
+    p_eval.add_argument(
+        "--hybrid-ml-weight",
+        type=float,
+        default=0.5,
+        help="Trọng số điểm ML trong chế độ hybrid [0, 1] (mặc định 0.5)",
+    )
+    p_eval.add_argument(
+        "--strict",
+        action="store_true",
+        help="Chế độ benchmark nghiêm ngặt: yêu cầu train/val/cal/test và không dùng latency chung",
+    )
+    p_eval.add_argument(
+        "--protocol",
+        choices=("protocol_b_new_sites", "protocol_a_known_sites_future"),
+        help="Giao thức tách dữ liệu: Protocol B (site mới) hoặc Protocol A (site cũ, quan sát tương lai)",
+    )
     p_eval.add_argument("--json", action="store_true", help="Xuất định dạng JSON")
+
+    p_replay = sub.add_parser(
+        "replay",
+        help="Chạy replay offline qua compare_snapshots + evaluate_diff thật và tùy chọn ablation",
+    )
+    p_replay.add_argument("--manifest", required=True, help="Đường dẫn tệp replay bundle JSON")
+    p_replay.add_argument("--output", "-o", help="Đường dẫn tệp báo cáo JSON đầu ra")
+    p_replay.add_argument(
+        "--ablation",
+        action="store_true",
+        help="Chạy ablation từng nhóm đặc trưng trên cùng tập replay",
+    )
+    p_replay.add_argument("--json", action="store_true", help="Xuất định dạng JSON")
 
     return parser
 
@@ -522,5 +580,7 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_migrate_legacy(args)
     if args.command == "evaluate":
         return _cmd_evaluate(args)
+    if args.command == "replay":
+        return _cmd_replay(args)
     parser.print_help()
     return EXIT_CONFIG_ERROR

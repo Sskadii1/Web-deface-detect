@@ -88,8 +88,12 @@ python checker.py doctor --config config.example.yaml --json
 No Internet access, external accounts, tokens, GPU, or TensorFlow required:
 
 ```bash
-python checker.py demo --output-dir demo_output
+python checker.py demo
+# Or specify a brand-new non-existent directory:
+python checker.py demo --output-dir demo_output_new
 ```
+
+> **Data Safety**: `demo` creates `--output-dir` atomically with `mkdir(exist_ok=False)` and never removes existing files or directories. Passing an already-existing directory exits with code `2` (`EXIT_CONFIG_ERROR`). Omit `--output-dir` to run inside a fresh temporary directory.
 
 The demo spins up fictional local fixture sites (`site-a`, `site-b`), executes baseline capture/approval, benign clock & banner updates, confirmed defacement with re-capture, restart deduplication, `503` outage isolation, and 2-scan consecutive recovery, then prints paths to the generated static HTML report, diff PNG, `events.jsonl`, and `monitor.db`.
 
@@ -142,9 +146,18 @@ python checker.py watch --config config.yaml
 python checker.py report --config config.yaml --target example-portal --output latest_report.html
 python checker.py report --config config.yaml --target example-portal --relative-images --output latest_report.html
 
-# 8. Evaluate a labeled site-disjoint manifest (leakage checks, ECE, conformal coverage)
-python checker.py evaluate --manifest dataset_manifest.json --output eval_report.json --json
+# 8. Evaluate a labeled manifest (schema v2.0.0, Protocol A/B, strict independent cal split)
+python checker.py evaluate --manifest docs/examples/p5_demo_manifest.json --strict --output eval_report.json --json
+
+# 9. Replay local PNG + HTML/snapshot bundles offline through compare_snapshots + evaluate_diff
+python checker.py replay --manifest replay_bundle.json --ablation --output replay_report.json --json
 ```
+
+> **Evaluation Contract Notes**:
+> - `baseline_score` must be finite and normalized in `[0, 1]`; binary `label` must be integer `0` or `1`.
+> - `ml_logits` in `evaluate` must be finite binary pairs `[clean, defaced]` across all evaluated rows. The unmapped 5-output `final_model.h5` is **never** sliced to binary logits and remains observe-only.
+> - Use a separate `cal` split (`--strict`) to fit conformal quantile $\hat{q}$ after freezing temperature $T$ on `val`. Legacy manifests without `cal` are marked `val_reused_descriptive_only` (`coverage_guarantee_claimed: false`).
+> - `hybrid` is a fused ranking score, not a calibrated probability; its `ece`, `conformal_coverage`, and `conformal_abstain_rate` are explicitly reported as `null` (`NOT_CALIBRATED`).
 
 ### Extending With Custom Detectors
 

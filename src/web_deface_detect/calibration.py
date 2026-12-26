@@ -161,7 +161,7 @@ class SplitConformalClassifier:
         scores = 1.0 - p[np.arange(n), y]
         scores_sorted = np.sort(scores)
         rank = math.ceil((n + 1) * (1.0 - self.alpha))
-        if rank >= n:
+        if rank > n:
             self.qhat = 1.0
         elif rank <= 1:
             self.qhat = float(scores_sorted[0])

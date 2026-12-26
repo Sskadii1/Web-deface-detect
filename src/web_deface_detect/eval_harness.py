@@ -7,6 +7,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
@@ -23,8 +24,10 @@ from .calibration import (
     fit_temperature,
 )
 from .compare import compute_dhash, hamming_distance
+from .lifecycle_eval import compute_valid_site_days
 
 EVAL_SCHEMA_VERSION = "2.0.0"
+SUPPORTED_MANIFEST_SCHEMA_VERSIONS: tuple[str, ...] = ("1.0.0", "1.1.0", "2.0.0", "2.1.0")
 ALLOWED_SPLIT_NAMES: tuple[str, ...] = ("train", "val", "cal", "test")
 ALLOWED_PROTOCOLS: frozenset[str] = frozenset(
     {"protocol_b_new_sites", "protocol_a_known_sites_future"}
@@ -61,6 +64,7 @@ def get_git_sha() -> str:
     try:
         proc = subprocess.run(
             ["git", "rev-parse", "--short=12", "HEAD"],
+            cwd=Path(__file__).resolve().parent,
             capture_output=True,
             text=True,
             timeout=5,
@@ -94,28 +98,28 @@ def _parse_iso(ts: Any) -> datetime | None:
 
 
 def _extract_dhash(record: dict[str, Any]) -> int | None:
-    raw = record.get("dhash")
-    if raw is not None:
+    supplied = None
+    if "dhash" in record:
+        raw = record["dhash"]
         if type(raw) is int:
-            return raw
-        if isinstance(raw, str) and raw.strip():
-            s = raw.strip().lower()
-            try:
-                return int(s, 16)
-            except ValueError as exc:
-                raise ValueError(f"Invalid hex dhash value: {raw!r}") from exc
-        raise ValueError(f"Invalid dhash type: {type(raw).__name__}")
-    img_path = record.get("image_path")
-    if img_path:
-        p = Path(str(img_path))
-        if not p.exists() or not p.is_file():
-            raise ValueError(f"Referenced image_path does not exist: {p}")
-        try:
-            with Image.open(p) as img:
-                return compute_dhash(img)
-        except (UnidentifiedImageError, OSError) as exc:
-            raise ValueError(f"Unreadable image file '{p}': {exc}") from exc
-    return None
+            supplied = raw
+        elif isinstance(raw, str) and re.fullmatch(r"(?:0x)?[0-9a-fA-F]{1,16}", raw):
+            supplied = int(raw, 16)
+        else:
+            raise ValueError("Invalid 64-bit dhash")
+    if "image_path" not in record:
+        return supplied
+    p = Path(record["image_path"])
+    if not p.is_file():
+        raise ValueError(f"Referenced image_path does not exist: {p}")
+    try:
+        with Image.open(p) as img:
+            actual = compute_dhash(img)
+    except (UnidentifiedImageError, OSError) as exc:
+        raise ValueError(f"Unreadable image file '{p}': {exc}") from exc
+    if supplied is not None and supplied != actual:
+        raise ValueError("Provided dhash disagrees with image_path")
+    return actual
 
 
 def _load_manifest_with_meta(
@@ -132,9 +136,16 @@ def _load_manifest_with_meta(
             for record in group:
                 if not isinstance(record, dict):
                     raise ValueError("Each manifest record must be a JSON object")
-                if record.get("image_path"):
+                if "image_path" in record:
+                    if not isinstance(record["image_path"], str) or not record["image_path"].strip():
+                        raise ValueError("Expected nonempty image_path")
                     raw_path = Path(str(record["image_path"]))
                     record["image_path"] = str(raw_path if raw_path.is_absolute() else (base_dir / raw_path))
+                if "content_path" in record:
+                    if not isinstance(record["content_path"], str) or not record["content_path"].strip():
+                        raise ValueError("Expected nonempty content_path")
+                    raw_cp = Path(str(record["content_path"]))
+                    record["content_path"] = str(raw_cp if raw_cp.is_absolute() else (base_dir / raw_cp))
         return records
 
     if p.suffix.lower() == ".jsonl":
@@ -153,27 +164,49 @@ def _load_manifest_with_meta(
             if sp not in splits:
                 raise ValueError(f"Invalid split name in JSONL manifest line {line_no}: {sp!r}")
             splits[sp].append(row)
-        return resolve_images(splits), {"format": "jsonl", "schema_version": None, "protocol": None}
+        meta = {
+            "format": "jsonl",
+            "schema_version": None,
+            "protocol": None,
+            "monitoring_windows": None,
+            "outage_windows": None,
+        }
+        return resolve_images(splits), meta
 
     data = json.loads(text)
     if not isinstance(data, dict):
         raise ValueError("Evaluation manifest JSON root must be an object")
 
     if "splits" in data:
+        if "schema_version" in data and data["schema_version"] not in SUPPORTED_MANIFEST_SCHEMA_VERSIONS:
+            raise ValueError("Unsupported manifest schema_version")
+        if "protocol" in data and data["protocol"] not in tuple(ALLOWED_PROTOCOLS):
+            raise ValueError("Unknown manifest protocol")
         unknown_top = sorted(set(data.keys()) - ALLOWED_WRAPPER_KEYS)
         if unknown_top:
             raise ValueError(f"Unknown top-level manifest keys: {unknown_top}")
         if not isinstance(data["splits"], dict):
             raise ValueError("Manifest 'splits' field must be an object")
         raw_splits = data["splits"]
+        raw_meta = data.get("metadata") if isinstance(data.get("metadata"), dict) else {}
         meta = {
             "format": "json",
             "schema_version": data.get("schema_version"),
             "protocol": data.get("protocol"),
+            "monitoring_windows": raw_meta.get("monitoring_windows"),
+            "outage_windows": raw_meta.get("outage_windows"),
+            "content_normalization_rule": raw_meta.get("content_normalization_rule"),
+            "usage_rights": raw_meta.get("usage_rights"),
         }
     else:
         raw_splits = data
-        meta = {"format": "json_flat", "schema_version": None, "protocol": None}
+        meta = {
+            "format": "json_flat",
+            "schema_version": None,
+            "protocol": None,
+            "monitoring_windows": None,
+            "outage_windows": None,
+        }
 
     unknown_splits = sorted(set(raw_splits.keys()) - set(ALLOWED_SPLIT_NAMES))
     if unknown_splits:
@@ -217,9 +250,28 @@ def validate_no_split_leakage(
         raise ValueError(f"Unknown split name(s): {unknown_keys}")
 
     violations: list[str] = []
+    total_violation_count = 0
+    max_violation_examples = 25
     offending_ids: set[str] = set()
     seen_ids: set[str] = set()
     checked_samples = 0
+    approval_count = 0
+    content_hash_count = 0
+    content_hash_bytes_verified_count = 0
+    incident_id_count = 0
+    positive_count = 0
+    positive_with_incident_id = 0
+    dhash_supplied_count = 0
+    image_path_count = 0
+    incident_starts: dict[tuple[str, str, str], datetime] = {}
+
+    def _record_violation(msg: str, ids: tuple[str, ...] = ()) -> None:
+        nonlocal total_violation_count
+        total_violation_count += 1
+        if len(violations) < max_violation_examples:
+            violations.append(msg)
+        for item in ids:
+            offending_ids.add(item)
 
     for sp in split_names:
         for i, row in enumerate(splits.get(sp, ())):
@@ -236,33 +288,62 @@ def validate_no_split_leakage(
             if enforce_temporal and obs_ts is None:
                 raise ValueError(f"{sp}[{i}] requires a timezone-aware timestamp_utc")
 
-            # Baseline temporal causality check (must not approve baseline AFTER observation/incident)
+            inc_start_ts = _parse_iso(row.get("incident_started_at_utc"))
+            if "incident_started_at_utc" in row:
+                if inc_start_ts is None:
+                    raise ValueError(f"{sp}[{i}] invalid incident_started_at_utc")
+                if row.get("label") == 1 and obs_ts is not None and inc_start_ts > obs_ts:
+                    raise ValueError(f"{sp}[{i}] positive observation precedes incident")
+                iid = row.get("incident_id")
+                if isinstance(iid, str) and incident_starts.setdefault((sp, site, iid.strip()), inc_start_ts) != inc_start_ts:
+                    raise ValueError("Inconsistent incident start for the same incident_id")
+
+            if row.get("label") == 1:
+                positive_count += 1
+                if isinstance(row.get("incident_id"), str) and row["incident_id"].strip():
+                    positive_with_incident_id += 1
+            if "dhash" in row and row.get("dhash") is not None:
+                dhash_supplied_count += 1
+            if "image_path" in row and row.get("image_path") is not None:
+                image_path_count += 1
+
+            # Baseline approval coverage is distinct from the number of scanned records.
             bl_raw = row.get("baseline_approved_at_utc")
             if bl_raw is not None:
+                approval_count += 1
                 bl_ts = _parse_iso(bl_raw)
                 if bl_ts is None:
+                    _record_violation(f"{sp}[{i}] invalid baseline_approved_at_utc (timezone required)", (sample,))
                     raise ValueError(f"{sp}[{i}] invalid baseline_approved_at_utc (timezone required)")
                 if obs_ts is not None and bl_ts > obs_ts:
-                    violations.append(
-                        f"BASELINE_CAUSALITY_VIOLATION({sp}:{sample}): baseline {bl_ts.isoformat()} > obs {obs_ts.isoformat()}"
+                    _record_violation(
+                        f"BASELINE_CAUSALITY_VIOLATION({sp}:{sample}): baseline {bl_ts.isoformat()} > obs {obs_ts.isoformat()}",
+                        (sample,),
                     )
-                    offending_ids.add(sample)
-                inc_start_raw = row.get("incident_started_at_utc")
-                if inc_start_raw is not None:
-                    inc_start_ts = _parse_iso(inc_start_raw)
-                    if inc_start_ts is None:
-                        raise ValueError(f"{sp}[{i}] invalid incident_started_at_utc (timezone required)")
-                    if bl_ts > inc_start_ts:
-                        violations.append(
-                            f"BASELINE_CAUSALITY_VIOLATION({sp}:{sample}): baseline {bl_ts.isoformat()} > incident_start {inc_start_ts.isoformat()}"
-                        )
-                        offending_ids.add(sample)
+                if inc_start_ts is not None and bl_ts > inc_start_ts:
+                    _record_violation(
+                        f"BASELINE_CAUSALITY_VIOLATION({sp}:{sample}): baseline {bl_ts.isoformat()} > incident_start {inc_start_ts.isoformat()}",
+                        (sample,),
+                    )
 
     # 1. Site-disjointness (enforced strictly for Protocol B; tracked for Protocol A)
     sites_by_split: dict[str, set[str]] = {
         sp: {str(r["site_id"]) for r in splits.get(sp, ())}
         for sp in split_names
     }
+    protocol_a_site_history: dict[str, list[str]] | None = None
+    if protocol == "protocol_a_known_sites_future":
+        seen_in_train = sites_by_split["train"]
+        seen_in_val_cal = sites_by_split["val"] | sites_by_split["cal"]
+        prior = seen_in_train | seen_in_val_cal
+        unseen = sorted(sites_by_split["test"] - prior)
+        if unseen:
+            raise ValueError(f"Protocol A requires a prior observation for each test site: {unseen[:10]}")
+        protocol_a_site_history = {
+            "test_sites_seen_in_train": sorted(sites_by_split["test"] & seen_in_train),
+            "test_sites_first_seen_in_val_or_cal_only": sorted((sites_by_split["test"] & seen_in_val_cal) - seen_in_train),
+            "unseen_test_sites": unseen,
+        }
     site_overlaps_found = False
     for i in range(len(split_names)):
         for j in range(i + 1, len(split_names)):
@@ -271,11 +352,13 @@ def validate_no_split_leakage(
             if overlap:
                 site_overlaps_found = True
                 if protocol == "protocol_b_new_sites":
-                    violations.append(f"SITE_OVERLAP({s1},{s2}): {overlap[:10]}")
-                    for sp_chk in (s1, s2):
-                        for r in splits.get(sp_chk, ()):
-                            if r["site_id"] in overlap:
-                                offending_ids.add(r["sample_id"])
+                    matched_ids = tuple(
+                        r["sample_id"]
+                        for sp_chk in (s1, s2)
+                        for r in splits.get(sp_chk, ())
+                        if r["site_id"] in overlap
+                    )
+                    _record_violation(f"SITE_OVERLAP({s1},{s2}): {overlap[:10]}", matched_ids)
 
     # 2. Temporal ordering (train <= val <= cal <= test)
     if enforce_temporal:
@@ -292,40 +375,44 @@ def validate_no_split_leakage(
                 max_early_id, max_early = max(ts_by_split[earlier], key=lambda x: x[1])
                 min_late_id, min_late = min(ts_by_split[later], key=lambda x: x[1])
                 if max_early > min_late:
-                    violations.append(
-                        f"TEMPORAL_OVERLAP({earlier},{later}): {max_early.isoformat()} > {min_late.isoformat()}"
+                    _record_violation(
+                        f"TEMPORAL_OVERLAP({earlier},{later}): {max_early.isoformat()} > {min_late.isoformat()}",
+                        (max_early_id, min_late_id),
                     )
-                    offending_ids.update((max_early_id, min_late_id))
 
     # 3. Cross-split exact content hash check (when provided)
     content_by_split: dict[str, dict[str, list[str]]] = {}
-    any_content_hash = False
     for sp in split_names:
         mapping: dict[str, list[str]] = {}
         for i, r in enumerate(splits.get(sp, ())):
             ch = r.get("content_sha256")
             if ch is None:
                 continue
-            if not isinstance(ch, str) or len(ch.strip()) != 64:
+            if not isinstance(ch, str) or not re.fullmatch(r"[a-fA-F0-9]{64}", ch):
                 raise ValueError(f"{sp}[{i}] invalid content_sha256")
-            any_content_hash = True
+            content_hash_count += 1
             key = ch.strip().lower()
+            if "content_path" in r:
+                cp = Path(str(r["content_path"]))
+                if not cp.is_file():
+                    raise ValueError(f"{sp}[{i}] referenced content_path does not exist: {cp}")
+                actual_sha = hashlib.sha256(cp.read_bytes()).hexdigest().lower()
+                if actual_sha != key:
+                    raise ValueError(f"{sp}[{i}] content_sha256 disagrees with content_path bytes")
+                content_hash_bytes_verified_count += 1
             mapping.setdefault(key, []).append(r["sample_id"])
         content_by_split[sp] = mapping
     for i in range(len(split_names)):
         for j in range(i + 1, len(split_names)):
             s1, s2 = split_names[i], split_names[j]
             dup_hashes = sorted(set(content_by_split[s1].keys()) & set(content_by_split[s2].keys()))
-            for dh_val in dup_hashes[:10]:
+            for dh_val in dup_hashes:
                 ids1 = content_by_split[s1][dh_val]
                 ids2 = content_by_split[s2][dh_val]
-                violations.append(f"CONTENT_HASH_OVERLAP({s1},{s2}): {dh_val[:12]}")
-                offending_ids.update(ids1)
-                offending_ids.update(ids2)
+                _record_violation(f"CONTENT_HASH_OVERLAP({s1},{s2}): {dh_val[:12]}", tuple([*ids1, *ids2]))
 
     # 4. Cross-split incident_id isolation (when provided)
     inc_by_split: dict[str, dict[str, list[str]]] = {}
-    any_incident_id = False
     for sp in split_names:
         mapping_inc: dict[str, list[str]] = {}
         for i, r in enumerate(splits.get(sp, ())):
@@ -334,17 +421,18 @@ def validate_no_split_leakage(
                 continue
             if not isinstance(iid, str) or not iid.strip():
                 raise ValueError(f"{sp}[{i}] invalid incident_id")
-            any_incident_id = True
+            incident_id_count += 1
             mapping_inc.setdefault(iid.strip(), []).append(r["sample_id"])
         inc_by_split[sp] = mapping_inc
     for i in range(len(split_names)):
         for j in range(i + 1, len(split_names)):
             s1, s2 = split_names[i], split_names[j]
             dup_incs = sorted(set(inc_by_split[s1].keys()) & set(inc_by_split[s2].keys()))
-            for inc_val in dup_incs[:10]:
-                violations.append(f"INCIDENT_OVERLAP({s1},{s2}): {inc_val}")
-                offending_ids.update(inc_by_split[s1][inc_val])
-                offending_ids.update(inc_by_split[s2][inc_val])
+            for inc_val in dup_incs:
+                _record_violation(
+                    f"INCIDENT_OVERLAP({s1},{s2}): {inc_val}",
+                    tuple([*inc_by_split[s1][inc_val], *inc_by_split[s2][inc_val]]),
+                )
 
     # 5. Cross-split perceptual near-duplicate dHash check
     hashes_by_split: dict[str, list[tuple[str, int]]] = {}
@@ -364,34 +452,62 @@ def validate_no_split_leakage(
                 for id2, h2 in hashes_by_split[s2]:
                     dist = hamming_distance(h1, h2)
                     if dist <= near_dup_max_distance:
-                        violations.append(
-                            f"NEAR_DUP_DHASH({s1}:{id1},{s2}:{id2}): dist={dist}<={near_dup_max_distance}"
+                        _record_violation(
+                            f"NEAR_DUP_DHASH({s1}:{id1},{s2}:{id2}): dist={dist}<={near_dup_max_distance}",
+                            (id1, id2),
                         )
-                        offending_ids.update((id1, id2))
-                        if len(violations) >= 25:
-                            break
-                if len(violations) >= 25:
-                    break
 
-    if violations:
-        raise LeakageError(
+    if total_violation_count > 0:
+        err = LeakageError(
             f"SPLIT_LEAKAGE_DETECTED: {'; '.join(violations[:5])}",
             details=violations,
             checked_samples=checked_samples,
-            rejected_samples=len(offending_ids) or len(violations),
+            rejected_samples=len(offending_ids) or total_violation_count,
         )
+        err.total_violation_count = total_violation_count  # type: ignore[attr-defined]
+        raise err
+
+    def _cov(present: int) -> dict[str, Any]:
+        return {
+            "present": present,
+            "missing": max(0, checked_samples - present),
+            "checked": checked_samples,
+            "all_present": checked_samples > 0 and present == checked_samples,
+        }
 
     return {
         "protocol": protocol,
+        "protocol_a_site_history": protocol_a_site_history,
         "checked_samples": checked_samples,
         "rejected_samples": 0,
+        "total_violation_count": 0,
+        "violation_examples_cap": max_violation_examples,
         "site_disjoint": not site_overlaps_found,
         "temporal_ordered": enforce_temporal,
         "near_duplicate_checked": True,
         "near_dup_max_distance": near_dup_max_distance,
-        "content_hash_checked": any_content_hash,
-        "incident_disjoint_checked": any_incident_id,
-        "baseline_causality_checked": True,
+        "content_hash_checked": checked_samples > 0 and content_hash_count == checked_samples,
+        "content_hash_count": content_hash_count,
+        "content_hash_source_verified": (
+            checked_samples > 0 and content_hash_bytes_verified_count == checked_samples
+        ),
+        "content_hash_verification_mode": (
+            "bytes_sha256_verified"
+            if (checked_samples > 0 and content_hash_bytes_verified_count == checked_samples)
+            else "format_only_not_hashed_from_bytes"
+        ),
+        "incident_disjoint_checked": checked_samples > 0 and incident_id_count == checked_samples,
+        "incident_id_present_count": incident_id_count,
+        "positive_incident_id_complete": positive_count > 0 and positive_with_incident_id == positive_count,
+        "baseline_causality_checked": checked_samples > 0 and approval_count == checked_samples,
+        "baseline_approval_count": approval_count,
+        "field_coverage": {
+            "baseline_approved_at_utc": _cov(approval_count),
+            "content_sha256": _cov(content_hash_count),
+            "incident_id": _cov(incident_id_count),
+            "dhash": _cov(dhash_supplied_count),
+            "image_path": _cov(image_path_count),
+        },
         "split_counts": {sp: len(splits.get(sp, ())) for sp in split_names},
     }
 
@@ -426,24 +542,25 @@ def _compute_pr_auc(y_true: np.ndarray, scores: np.ndarray) -> float | None:
     if positives == 0 or y_true.size == 0:
         return None
     order = np.argsort(-scores, kind="mergesort")
-    y_sorted = y_true[order]
-    tp = np.cumsum(y_sorted == 1)
-    fp = np.cumsum(y_sorted == 0)
-    recalls = tp / float(positives)
-    precisions = tp / np.maximum(tp + fp, 1)
-    # Integrate step-wise AP (matches sklearn average_precision_score semantics)
-    prev_rec = 0.0
-    ap = 0.0
-    for rec, prec in zip(recalls, precisions):
-        ap += float(prec) * (float(rec) - prev_rec)
-        prev_rec = float(rec)
-    return round(max(0.0, min(1.0, ap)), 6)
+    ordered_scores = scores[order]
+    # Each distinct threshold includes the entire tie group at once.
+    ends = np.flatnonzero(np.r_[ordered_scores[1:] != ordered_scores[:-1], True])
+    tp = np.cumsum(y_true[order] == 1)[ends]
+    precision = tp / (ends + 1)
+    ap = np.dot(np.diff(tp, prepend=0), precision) / positives
+    return round(float(ap), 6)
 
 
-def _tune_threshold(scores: np.ndarray, labels: np.ndarray) -> float:
-    """Tune scalar threshold strictly on validation split maximizing F1."""
+def _tune_threshold(scores: np.ndarray, labels: np.ndarray) -> tuple[float, str]:
+    """Tune scalar threshold strictly on validation split maximizing F1.
+
+    Guards against single-class validation splits (avoids degenerating to threshold=0.0).
+    """
     if scores.size == 0:
-        return 0.5
+        return 0.5, "EMPTY_VAL_FALLBACK"
+    unique_classes = np.unique(labels)
+    if unique_classes.size < 2:
+        return 0.5, "SINGLE_CLASS_VAL_FALLBACK"
     candidates = sorted(set([0.0, 0.25, 0.5, 0.75, 1.0, *[float(s) for s in scores]]))
     best_th = 0.5
     best_f1 = -1.0
@@ -455,7 +572,7 @@ def _tune_threshold(scores: np.ndarray, labels: np.ndarray) -> float:
             best_f1 = f1
             best_prec = prec
             best_th = th
-    return float(best_th)
+    return float(best_th), "TUNED_ON_VAL"
 
 
 def _compute_site_days(records: list[dict[str, Any]]) -> float:
@@ -527,10 +644,10 @@ def _compute_mode_inconclusive_rate(
         for r in records
         if isinstance(r.get("mode_inconclusive"), dict) and mode_name in r["mode_inconclusive"]
     ]
+    if strict and len(mode_flags) != len(records):
+        return None, "partial_mode_measurement" if mode_flags else "not_measured_per_mode"
     if mode_flags:
         return round(sum(1 for f in mode_flags if f) / float(len(records)), 6), "mode_specific"
-    if strict and not any("inconclusive" in r for r in records):
-        return None, "not_measured_per_mode"
     count = sum(1 for r in records if r.get("inconclusive"))
     return round(count / float(len(records)), 6), "shared_unmeasured_per_mode"
 
@@ -545,12 +662,12 @@ def _compute_incident_metrics(
     if not has_inc:
         return {"available": False, "reason": "NO_INCIDENT_ID_IN_MANIFEST"}
 
-    groups: dict[str, list[tuple[dict[str, Any], int, int]]] = {}
+    groups: dict[tuple[str, str], list[tuple[dict[str, Any], int, int]]] = {}
     false_open_sites: set[tuple[str, str]] = set()
     for rec, y, yp in zip(test_records, test_labels.tolist(), preds.tolist()):
         iid = rec.get("incident_id")
         if iid:
-            groups.setdefault(str(iid), []).append((rec, int(y), int(yp)))
+            groups.setdefault((rec["site_id"], iid.strip()), []).append((rec, int(y), int(yp)))
         elif int(y) == 0 and int(yp) == 1:
             dt = _parse_iso(rec.get("timestamp_utc"))
             day = dt.date().isoformat() if dt else "unknown"
@@ -568,21 +685,28 @@ def _compute_incident_metrics(
             key=lambda t: _parse_iso(t[0].get("timestamp_utc")) or datetime.min.replace(tzinfo=timezone.utc),
         )
         is_true_inc = any(y == 1 for _, y, _ in items_sorted)
-        first_open = next((t[0] for t in items_sorted if t[2] == 1), None)
-        if is_true_inc:
-            true_incidents += 1
-            if first_open is not None:
-                detected_incidents += 1
-                unique_opens += 1
-                start_ts = _parse_iso(first_open.get("incident_started_at_utc"))
-                if start_ts is None:
-                    start_ts = _parse_iso(items_sorted[0][0].get("incident_started_at_utc"))
-                open_ts = _parse_iso(first_open.get("timestamp_utc"))
-                if start_ts is not None and open_ts is not None:
-                    ttfo_secs.append(max(0.0, (open_ts - start_ts).total_seconds()))
-        elif first_open is not None:
+        # A clean scan cannot detect a later positive scan, even with the same ID.
+        if any(y == 0 and yp == 1 for _, y, yp in items_sorted):
             unique_opens += 1
             false_alert_opens += 1
+        if not is_true_inc:
+            continue
+        true_incidents += 1
+        start_ts = next(
+            (ts for row, _, _ in items_sorted if (ts := _parse_iso(row.get("incident_started_at_utc"))) is not None),
+            None,
+        )
+        for row, y, yp in items_sorted:
+            if not (y == 1 and yp == 1):
+                continue
+            open_ts = _parse_iso(row.get("timestamp_utc"))
+            if start_ts is not None and (open_ts is None or open_ts < start_ts):
+                continue
+            detected_incidents += 1
+            unique_opens += 1
+            if start_ts is not None and open_ts is not None:
+                ttfo_secs.append((open_ts - start_ts).total_seconds())
+            break
 
     ttfo_stats: dict[str, float | None] = {"mean_sec": None, "p95_sec": None}
     if ttfo_secs:
@@ -594,6 +718,7 @@ def _compute_incident_metrics(
 
     return {
         "available": True,
+        "source": "SIMULATED_FROM_PREDICTIONS_NOT_RUNTIME_EVENTS",
         "true_incidents": true_incidents,
         "detected_incidents": detected_incidents,
         "unique_open_alerts": unique_opens,
@@ -667,12 +792,24 @@ def _evaluate_mode(
     obs_window_hours: float | None,
     strict: bool,
     min_sites_for_ci: int = 10,
+    op_site_days_report: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    th = _tune_threshold(val_scores, val_labels)
+    th, th_status = _tune_threshold(val_scores, val_labels)
     preds = (test_scores >= th).astype(np.int64)
     cm = _confusion_metrics(test_labels, preds)
     pr_auc = _compute_pr_auc(test_labels, test_scores)
     inc_rate, inc_source = _compute_mode_inconclusive_rate(test_records, mode_name, strict=strict)
+    mode_flags_present = sum(
+        1
+        for r in test_records
+        if isinstance(r.get("mode_inconclusive"), dict) and mode_name in r["mode_inconclusive"]
+    )
+    inc_measured = (
+        mode_flags_present
+        if inc_source in {"mode_specific", "partial_mode_measurement"}
+        else sum(1 for r in test_records if "inconclusive" in r)
+    )
+    inc_missing = max(0, len(test_records) - inc_measured)
     latency = _compute_mode_latency_stats(test_records, mode_name, strict=strict)
     incident_metrics = _compute_incident_metrics(test_records, test_labels, preds, site_days)
     site_count = len({str(r["site_id"]) for r in test_records})
@@ -694,8 +831,10 @@ def _evaluate_mode(
         if conformal is not None and conformal.qhat is not None:
             covered = 0
             abstained = 0
+            singleton_disagreements = 0
             decided_idx: list[int] = []
             overall_preds_with_abst: list[int] = []
+            overall_preds_singleton: list[int] = []
             for idx, (row, label, raw_pred) in enumerate(
                 zip(test_probs, test_labels.tolist(), preds.tolist())
             ):
@@ -705,17 +844,22 @@ def _evaluate_mode(
                 if is_abst:
                     abstained += 1
                     overall_preds_with_abst.append(0)
+                    overall_preds_singleton.append(0)
                 else:
                     decided_idx.append(idx)
                     overall_preds_with_abst.append(int(raw_pred))
+                    singleton_cls = int(pset[0])
+                    overall_preds_singleton.append(singleton_cls)
+                    if singleton_cls != int(raw_pred):
+                        singleton_disagreements += 1
             n_tot = float(test_probs.shape[0])
             conf_cov = round(covered / n_tot, 6)
             conf_abst = round(abstained / n_tot, 6)
             conf_abst_count = abstained
-            cm_with_abst = _confusion_metrics(
-                test_labels,
-                np.asarray(overall_preds_with_abst, dtype=np.int64),
-            )
+            abst_arr = np.asarray(overall_preds_with_abst, dtype=np.int64)
+            sing_arr = np.asarray(overall_preds_singleton, dtype=np.int64)
+            cm_with_abst = _confusion_metrics(test_labels, abst_arr)
+            cm_sing = _confusion_metrics(test_labels, sing_arr)
             decided_metrics: dict[str, Any] | None = None
             if decided_idx:
                 d_arr = np.asarray(decided_idx, dtype=np.int64)
@@ -735,7 +879,15 @@ def _evaluate_mode(
                 "abstain_count": abstained,
                 "abstain_rate": conf_abst,
                 "coverage": conf_cov,
+                "singleton_threshold_disagreement_count": singleton_disagreements,
                 "overall_with_abstention_as_non_alert": {
+                    "policy": "THRESHOLD_PREDICTION_IF_CONFORMAL_SINGLETON_ELSE_NON_ALERT",
+                    "incident_metrics": _compute_incident_metrics(
+                        test_records, test_labels, abst_arr, site_days
+                    ),
+                    "cluster_ci_95": _site_cluster_bootstrap_ci(
+                        test_records, test_labels, abst_arr, min_sites=min_sites_for_ci
+                    ),
                     "tp": cm_with_abst["tp"],
                     "fp": cm_with_abst["fp"],
                     "fn": cm_with_abst["fn"],
@@ -743,6 +895,22 @@ def _evaluate_mode(
                     "precision": round(float(cm_with_abst["precision"]), 6),
                     "recall": round(float(cm_with_abst["recall"]), 6),
                     "f1": round(float(cm_with_abst["f1"]), 6),
+                },
+                "overall_conformal_singleton_policy": {
+                    "policy": "CONFORMAL_SINGLETON_CLASS_IF_LEN_1_ELSE_NON_ALERT",
+                    "incident_metrics": _compute_incident_metrics(
+                        test_records, test_labels, sing_arr, site_days
+                    ),
+                    "cluster_ci_95": _site_cluster_bootstrap_ci(
+                        test_records, test_labels, sing_arr, min_sites=min_sites_for_ci
+                    ),
+                    "tp": cm_sing["tp"],
+                    "fp": cm_sing["fp"],
+                    "fn": cm_sing["fn"],
+                    "tn": cm_sing["tn"],
+                    "precision": round(float(cm_sing["precision"]), 6),
+                    "recall": round(float(cm_sing["recall"]), 6),
+                    "f1": round(float(cm_sing["f1"]), 6),
                 },
                 "decided_subset": decided_metrics,
             }
@@ -753,9 +921,26 @@ def _evaluate_mode(
         if incident_metrics.get("available")
         else fp_per_site_day
     )
+    op_valid_days = op_site_days_report.get("valid_site_days") if op_site_days_report else None
+    op_false_alerts = (
+        round(int(incident_metrics["false_alert_opens"]) / op_valid_days, 6)
+        if (op_valid_days and op_valid_days > 0 and incident_metrics.get("available"))
+        else None
+    )
+    op_reason = (
+        None
+        if op_false_alerts is not None
+        else (
+            op_site_days_report.get("reason")
+            if (op_site_days_report and not op_site_days_report.get("available"))
+            else "NO_INCIDENT_ID_IN_MANIFEST"
+        )
+    )
 
     return {
+        "decision_policy": "RAW_THRESHOLD_BEFORE_ABSTENTION",
         "validation_threshold": round(th, 6),
+        "validation_threshold_status": th_status,
         "tp": cm["tp"],
         "fp": cm["fp"],
         "fn": cm["fn"],
@@ -764,6 +949,7 @@ def _evaluate_mode(
         "recall": round(float(cm["recall"]), 6),
         "f1": round(float(cm["f1"]), 6),
         "pr_auc": pr_auc,
+        "pr_auc_definition": "STEP_AVERAGE_PRECISION_TIE_AWARE",
         "ece": ece_val,
         "conformal_coverage": conf_cov,
         "conformal_abstain_count": conf_abst_count,
@@ -771,11 +957,18 @@ def _evaluate_mode(
         "abstention_breakdown": abstention_breakdown,
         "site_count": site_count,
         "site_days": round(site_days, 6),
+        "site_days_source": "sum_manifest" if all("site_days" in r for r in test_records) else "distinct_site_utc_date_proxy",
+        "operational_valid_site_days": op_valid_days,
+        "operational_false_alerts_per_site_day": op_false_alerts,
+        "operational_rate_reason": op_reason,
         "observation_window_hours": obs_window_hours,
         "false_positives_per_site_day": fp_per_site_day,
         "false_alerts_per_site_day": false_alerts_rate,
         "inconclusive_rate": inc_rate,
         "inconclusive_source": inc_source,
+        "inconclusive_measured_count": inc_measured,
+        "inconclusive_missing_count": inc_missing,
+        "inconclusive_denominator": len(test_records),
         "detection_latency_ms": latency,
         "incident_metrics": incident_metrics,
         "cluster_ci_95": cluster_ci,
@@ -789,6 +982,28 @@ def _extract_ml_logits(records: list[dict[str, Any]]) -> np.ndarray | None:
     return np.asarray([r["ml_logits"] for r in records], dtype=np.float64)
 
 
+def _validate_telemetry(row: dict[str, Any]) -> None:
+    def validate_value(name: str, value: Any) -> None:
+        if "inconclusive" in name:
+            if type(value) is not bool:
+                raise ValueError(f"{name} requires boolean values")
+        elif type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+            raise ValueError(f"{name} requires finite non-negative numbers")
+        elif name == "site_days" and value == 0:
+            raise ValueError("site_days must be positive")
+
+    modes = {"baseline_only", "ml_only", "hybrid"}
+    for name in ("mode_latency_ms", "mode_inconclusive"):
+        if name in row:
+            if not isinstance(row[name], dict) or set(row[name]) - modes:
+                raise ValueError(f"Invalid {name} mapping")
+            for value in row[name].values():
+                validate_value(name, value)
+    for name in ("site_days", "detection_latency_ms", "inconclusive", *(f"latency_ms_{m}" for m in modes)):
+        if name in row:
+            validate_value(name, row[name])
+
+
 def _validate_binary_record_fields(
     splits: dict[str, list[dict[str, Any]]],
     *,
@@ -800,6 +1015,8 @@ def _validate_binary_record_fields(
 
     for sp in ALLOWED_SPLIT_NAMES:
         for i, r in enumerate(splits.get(sp, ())):
+            if strict:
+                _validate_telemetry(r)
             label = r.get("label")
             if type(label) is not int or label not in (0, 1):
                 raise ValueError(f"{sp}[{i}] expected an integer binary label (0 or 1)")
@@ -851,6 +1068,8 @@ def evaluate_dataset(
         raise ValueError("Expected hybrid_ml_weight in [0,1]")
 
     splits, manifest_meta = _load_manifest_with_meta(manifest_path)
+    if strict and not enforce_temporal:
+        raise ValueError("Strict mode requires chronological splits")
     effective_protocol = protocol or manifest_meta.get("protocol") or "protocol_b_new_sites"
 
     leakage_report = validate_no_split_leakage(
@@ -871,11 +1090,21 @@ def evaluate_dataset(
 
     val_labels = np.asarray([int(r["label"]) for r in val_recs], dtype=np.int64)
     test_labels = np.asarray([int(r["label"]) for r in test_recs], dtype=np.int64)
+    if strict and np.unique(val_labels).size < 2:
+        raise ValueError(
+            "Validation split contains only one class; both binary classes (0 and 1) are required in strict mode"
+        )
     val_base = np.asarray([float(r["baseline_score"]) for r in val_recs], dtype=np.float64)
     test_base = np.asarray([float(r["baseline_score"]) for r in test_recs], dtype=np.float64)
 
+    if strict and len({"site_days" in row for row in test_recs}) > 1:
+        raise ValueError("Partial site_days column on test")
     site_days = _compute_site_days(test_recs)
     obs_window_hours = _compute_observation_window_hours(test_recs)
+    op_site_days_report = compute_valid_site_days(
+        manifest_meta.get("monitoring_windows"),
+        outage_windows=manifest_meta.get("outage_windows"),
+    )
 
     modes: dict[str, Any] = {}
     modes["baseline_only"] = _evaluate_mode(
@@ -889,6 +1118,7 @@ def evaluate_dataset(
         obs_window_hours=obs_window_hours,
         strict=strict,
         min_sites_for_ci=min_sites_for_ci,
+        op_site_days_report=op_site_days_report,
     )
     modes["baseline_only"]["calibration_status"] = "NOT_CALIBRATED"
 
@@ -940,6 +1170,7 @@ def evaluate_dataset(
             obs_window_hours=obs_window_hours,
             strict=strict,
             min_sites_for_ci=min_sites_for_ci,
+            op_site_days_report=op_site_days_report,
         )
         modes["ml_only"]["calibration_status"] = (
             "CALIBRATED_SPLIT_CONFORMAL" if not descriptive_only else "DESCRIPTIVE_ONLY_VAL_REUSED"
@@ -962,6 +1193,7 @@ def evaluate_dataset(
             obs_window_hours=obs_window_hours,
             strict=strict,
             min_sites_for_ci=min_sites_for_ci,
+            op_site_days_report=op_site_days_report,
         )
         modes["hybrid"]["calibration_status"] = "NOT_CALIBRATED"
         modes["hybrid"]["ml_weight"] = w_ml
@@ -993,12 +1225,26 @@ def evaluate_dataset(
         }
     )
 
+    blocking_reasons: list[str] = ["REAL_WORLD_ACCURACY_UNVERIFIED"]
+    if not leakage_report.get("baseline_causality_checked"):
+        blocking_reasons.append("MISSING_BASELINE_APPROVAL_EVIDENCE")
+    if calibration_meta.get("descriptive_only"):
+        blocking_reasons.append("CALIBRATION_REUSED_VAL_DESCRIPTIVE_ONLY")
+    if not op_site_days_report.get("available"):
+        blocking_reasons.append(str(op_site_days_report.get("reason") or "MISSING_MONITORING_WINDOWS"))
+    if modes["baseline_only"]["cluster_ci_95"]["status"] != "COMPUTED":
+        blocking_reasons.append("INSUFFICIENT_SITES_FOR_CLUSTER_CI")
+
     return {
         "schema_version": EVAL_SCHEMA_VERSION,
         "note": "EVALUATION_REPORT",
         "score_source": "manifest_precomputed",
         "benchmark_mode": "strict" if strict else "legacy_compatible",
         "real_world_accuracy_status": "REAL_WORLD_ACCURACY_UNVERIFIED",
+        "publication_readiness": {
+            "ready_for_benchmark_publication": False,
+            "blocking_reasons": blocking_reasons,
+        },
         "protocol_spec": protocol_spec,
         "provenance": {
             "scoring_function_version": f"eval_harness:{EVAL_SCHEMA_VERSION}/rules:{RULES_VERSION}",
@@ -1019,5 +1265,6 @@ def evaluate_dataset(
         },
         "leakage_checks": leakage_report,
         "calibration": calibration_meta,
+        "monitoring_windows_report": op_site_days_report,
         "modes": modes,
     }

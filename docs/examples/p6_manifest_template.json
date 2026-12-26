@@ -1,0 +1,162 @@
+{
+  "schema_version": "2.1.0",
+  "protocol": "protocol_b_new_sites",
+  "description": "SYNTHETIC P6 manifest template demonstrating all required provenance fields before collecting real authorized data. Contains NO real targets, customer data, or trained scores.",
+  "metadata": {
+    "usage_rights": "SYNTHETIC_FIXTURE_ONLY_NO_REAL_DATA",
+    "content_normalization_rule": "utf8_raw_bytes_sha256",
+    "monitoring_windows": [
+      {
+        "site_id": "template-test-site-a",
+        "start_utc": "2026-02-01T00:00:00Z",
+        "end_utc": "2026-02-02T00:00:00Z"
+      },
+      {
+        "site_id": "template-test-site-b",
+        "start_utc": "2026-02-01T00:00:00Z",
+        "end_utc": "2026-02-02T00:00:00Z"
+      }
+    ],
+    "outage_windows": [
+      {
+        "site_id": "template-test-site-a",
+        "start_utc": "2026-02-01T12:00:00Z",
+        "end_utc": "2026-02-01T14:00:00Z"
+      }
+    ]
+  },
+  "splits": {
+    "train": [
+      {
+        "sample_id": "p6-tmpl-tr-001",
+        "site_id": "template-train-site-a",
+        "baseline_id": "bl_tmpl_tr_a_v1",
+        "baseline_version": 1,
+        "baseline_approved_at_utc": "2026-01-01T00:00:00Z",
+        "timestamp_utc": "2026-01-02T08:00:00Z",
+        "label": 0,
+        "label_evidence": "synthetic_clean_control",
+        "score_source": "template_placeholder",
+        "usage_rights": "SYNTHETIC_FIXTURE_ONLY",
+        "dhash": "0000000000000001",
+        "baseline_score": 0.05
+      },
+      {
+        "sample_id": "p6-tmpl-tr-002",
+        "site_id": "template-train-site-b",
+        "baseline_id": "bl_tmpl_tr_b_v1",
+        "baseline_version": 1,
+        "baseline_approved_at_utc": "2026-01-01T00:00:00Z",
+        "timestamp_utc": "2026-01-02T09:00:00Z",
+        "incident_id": "inc-tmpl-tr-1",
+        "incident_started_at_utc": "2026-01-02T08:45:00Z",
+        "label": 1,
+        "label_evidence": "synthetic_defaced_fixture",
+        "score_source": "template_placeholder",
+        "usage_rights": "SYNTHETIC_FIXTURE_ONLY",
+        "dhash": "ffff000000000001",
+        "baseline_score": 0.92
+      }
+    ],
+    "val": [
+      {
+        "sample_id": "p6-tmpl-val-001",
+        "site_id": "template-val-site-a",
+        "baseline_id": "bl_tmpl_val_a_v1",
+        "baseline_version": 1,
+        "baseline_approved_at_utc": "2026-01-10T00:00:00Z",
+        "timestamp_utc": "2026-01-11T08:00:00Z",
+        "label": 0,
+        "label_evidence": "synthetic_clean_control",
+        "score_source": "template_placeholder",
+        "usage_rights": "SYNTHETIC_FIXTURE_ONLY",
+        "dhash": "0000ffff00000001",
+        "baseline_score": 0.08
+      },
+      {
+        "sample_id": "p6-tmpl-val-002",
+        "site_id": "template-val-site-b",
+        "baseline_id": "bl_tmpl_val_b_v1",
+        "baseline_version": 1,
+        "baseline_approved_at_utc": "2026-01-10T00:00:00Z",
+        "timestamp_utc": "2026-01-11T09:00:00Z",
+        "incident_id": "inc-tmpl-val-1",
+        "incident_started_at_utc": "2026-01-11T08:50:00Z",
+        "label": 1,
+        "label_evidence": "synthetic_defaced_fixture",
+        "score_source": "template_placeholder",
+        "usage_rights": "SYNTHETIC_FIXTURE_ONLY",
+        "dhash": "00000000ffff0001",
+        "baseline_score": 0.90
+      }
+    ],
+    "cal": [
+      {
+        "sample_id": "p6-tmpl-cal-001",
+        "site_id": "template-cal-site-a",
+        "baseline_id": "bl_tmpl_cal_a_v1",
+        "baseline_version": 1,
+        "baseline_approved_at_utc": "2026-01-20T00:00:00Z",
+        "timestamp_utc": "2026-01-21T08:00:00Z",
+        "label": 0,
+        "label_evidence": "synthetic_clean_control",
+        "score_source": "template_placeholder",
+        "usage_rights": "SYNTHETIC_FIXTURE_ONLY",
+        "dhash": "f0f0f0f000000001",
+        "baseline_score": 0.09
+      },
+      {
+        "sample_id": "p6-tmpl-cal-002",
+        "site_id": "template-cal-site-b",
+        "baseline_id": "bl_tmpl_cal_b_v1",
+        "baseline_version": 1,
+        "baseline_approved_at_utc": "2026-01-20T00:00:00Z",
+        "timestamp_utc": "2026-01-21T09:00:00Z",
+        "incident_id": "inc-tmpl-cal-1",
+        "incident_started_at_utc": "2026-01-21T08:40:00Z",
+        "label": 1,
+        "label_evidence": "synthetic_defaced_fixture",
+        "score_source": "template_placeholder",
+        "usage_rights": "SYNTHETIC_FIXTURE_ONLY",
+        "dhash": "0f0f0f0f00000001",
+        "baseline_score": 0.88
+      }
+    ],
+    "test": [
+      {
+        "sample_id": "p6-tmpl-test-001",
+        "site_id": "template-test-site-a",
+        "baseline_id": "bl_tmpl_test_a_v1",
+        "baseline_version": 1,
+        "baseline_approved_at_utc": "2026-01-31T00:00:00Z",
+        "timestamp_utc": "2026-02-01T08:00:00Z",
+        "label": 0,
+        "label_evidence": "synthetic_clean_control",
+        "score_source": "template_placeholder",
+        "usage_rights": "SYNTHETIC_FIXTURE_ONLY",
+        "dhash": "aaaa555500000001",
+        "baseline_score": 0.06,
+        "mode_latency_ms": { "baseline_only": 110.0 },
+        "mode_inconclusive": { "baseline_only": false }
+      },
+      {
+        "sample_id": "p6-tmpl-test-002",
+        "site_id": "template-test-site-b",
+        "baseline_id": "bl_tmpl_test_b_v1",
+        "baseline_version": 1,
+        "baseline_approved_at_utc": "2026-01-31T00:00:00Z",
+        "timestamp_utc": "2026-02-01T09:05:00Z",
+        "incident_id": "inc-tmpl-test-1",
+        "incident_started_at_utc": "2026-02-01T09:00:00Z",
+        "label": 1,
+        "label_evidence": "synthetic_defaced_fixture",
+        "score_source": "template_placeholder",
+        "usage_rights": "SYNTHETIC_FIXTURE_ONLY",
+        "dhash": "5555aaaa00000001",
+        "baseline_score": 0.94,
+        "mode_latency_ms": { "baseline_only": 125.0 },
+        "mode_inconclusive": { "baseline_only": false }
+      }
+    ]
+  }
+}

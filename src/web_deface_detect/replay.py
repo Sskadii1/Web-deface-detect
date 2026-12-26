@@ -7,9 +7,11 @@ decisions versus which signals are currently recorded as telemetry only.
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 import time
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
@@ -217,6 +219,119 @@ def run_signal_ablation(
     }
 
 
+def _plugin_metadata(detector_registry: DetectorRegistry | None) -> list[dict[str, Any]]:
+    if detector_registry is None:
+        return []
+    out: list[dict[str, Any]] = []
+    for name in detector_registry.list_detectors():
+        det = detector_registry.get(name)
+        ver = getattr(det, "version", "unspecified")
+        cfg = getattr(det, "config", None)
+        out.append(
+            {
+                "name": name,
+                "version": str(ver),
+                "config": cfg if isinstance(cfg, (dict, list, str, int, float, bool)) else None,
+            }
+        )
+    return out
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _ablate_metrics(metrics: DiffMetrics, drop_group: str) -> DiffMetrics:
+    """Return a copy of DiffMetrics neutralizing one active signal group for leave-one-group-out ablation."""
+    if drop_group == "visual":
+        return dataclasses.replace(
+            metrics,
+            viewport_ssim=1.0,
+            below_fold_ssim=None,
+            phash_distance=0,
+            changed_pixel_ratio=0.0,
+            below_fold_changed_pixel_ratio=None,
+            below_fold_change_detected=False,
+        )
+    if drop_group == "text":
+        return dataclasses.replace(
+            metrics,
+            title_changed=False,
+            text_similarity=1.0,
+            main_text_similarity=1.0,
+            defacement_keyword_hits_added=(),
+        )
+    if drop_group == "dom":
+        return dataclasses.replace(metrics, dom_similarity=1.0)
+    if drop_group == "supply_chain":
+        return dataclasses.replace(
+            metrics,
+            added_iframes=(),
+            added_external_links=(),
+            added_scripts=(),
+            important_links_changed=(),
+            added_inline_script_hashes=(),
+            added_form_actions=(),
+            sri_removed_scripts=(),
+            degraded_security_headers=(),
+        )
+    return metrics
+
+
+def run_pipeline_leave_one_group_out(
+    metrics_items: list[tuple[dict[str, Any], DiffMetrics, ThresholdsConfig]],
+) -> dict[str, Any]:
+    """Re-run evaluate_diff() dropping one active signal group at a time on the same replay set."""
+    labeled = [item for item in metrics_items if type(item[0].get("label")) is int and item[0]["label"] in (0, 1)]
+    if not labeled:
+        return {"available": False, "reason": "NO_BINARY_LABELS_IN_REPLAY_BUNDLE"}
+
+    labels = np.asarray([int(rec["label"]) for rec, _, _ in labeled], dtype=np.int64)
+    variants = (
+        ("full_pipeline", None),
+        ("without_visual", "visual"),
+        ("without_text", "text"),
+        ("without_dom", "dom"),
+        ("without_supply_chain", "supply_chain"),
+    )
+    out: dict[str, Any] = {}
+    for var_name, drop in variants:
+        preds_rev: list[int] = []
+        preds_takeover: list[int] = []
+        for rec, m, th in labeled:
+            ablated = m if drop is None else _ablate_metrics(m, drop)
+            dec = evaluate_diff(
+                metrics=ablated,
+                thresholds=th,
+                baseline_id=str(rec.get("sample_id", "ablation")),
+                ml_status="DISABLED",
+                is_recapture_confirmation=bool(rec.get("is_recapture_confirmation", False)),
+            )
+            preds_rev.append(1 if dec.content_verdict in {"SUSPECTED_DEFACEMENT", "REVIEW"} else 0)
+            preds_takeover.append(1 if dec.content_verdict == "SUSPECTED_DEFACEMENT" else 0)
+        cm_rev = _confusion_metrics(labels, np.asarray(preds_rev, dtype=np.int64))
+        cm_tak = _confusion_metrics(labels, np.asarray(preds_takeover, dtype=np.int64))
+        out[var_name] = {
+            "dropped_group": drop,
+            "review_or_suspected_defacement": {
+                k: round(float(v), 6) if isinstance(v, float) else v for k, v in cm_rev.items()
+            },
+            "suspected_defacement_only": {
+                k: round(float(v), 6) if isinstance(v, float) else v for k, v in cm_tak.items()
+            },
+        }
+    return {
+        "available": True,
+        "sample_count": len(labeled),
+        "note": "PIPELINE_LEAVE_ONE_GROUP_OUT_DESCRIPTIVE_ONLY",
+        "variants": out,
+    }
+
+
 def replay_bundle(
     manifest_path: str | Path,
     *,
@@ -229,26 +344,18 @@ def replay_bundle(
     if not p.exists():
         raise FileNotFoundError(f"Replay bundle manifest not found: {p}")
     base_dir = p.parent.resolve()
+    manifest_sha256 = _sha256_file(p)
     data = json.loads(p.read_text(encoding="utf-8"))
     if not isinstance(data, dict) or not isinstance(data.get("samples"), list):
         raise ValueError("Replay bundle manifest must be a JSON object containing a 'samples' list")
 
     th = thresholds or ThresholdsConfig()
+    plugins_meta = _plugin_metadata(detector_registry)
     cfg_digest = hashlib.sha256(
         json.dumps(
             {
-                "rules_version": th.rules_version,
-                "ssim_unchanged_min": th.ssim_unchanged_min,
-                "ssim_major_change_max": th.ssim_major_change_max,
-                "ssim_below_fold_review_max": th.ssim_below_fold_review_max,
-                "phash_unchanged_max": th.phash_unchanged_max,
-                "phash_major_change_min": th.phash_major_change_min,
-                "changed_pixel_unchanged_max": th.changed_pixel_unchanged_max,
-                "changed_pixel_major_min": th.changed_pixel_major_min,
-                "text_similarity_unchanged_min": th.text_similarity_unchanged_min,
-                "text_similarity_major_max": th.text_similarity_major_max,
-                "dom_similarity_unchanged_min": th.dom_similarity_unchanged_min,
-                "dom_similarity_major_max": th.dom_similarity_major_max,
+                "thresholds": asdict(th),
+                "detectors": plugins_meta,
             },
             sort_keys=True,
             separators=(",", ":"),
@@ -256,8 +363,12 @@ def replay_bundle(
     ).hexdigest()[:16]
 
     records: list[dict[str, Any]] = []
+    metrics_items: list[tuple[dict[str, Any], DiffMetrics, ThresholdsConfig]] = []
+    artifact_hashes: dict[str, str] = {}
     parity_mismatches = 0
     parity_checked = 0
+    reason_code_checked = 0
+    reason_code_mismatches = 0
 
     for idx, sample in enumerate(data["samples"]):
         if not isinstance(sample, dict):
@@ -273,6 +384,15 @@ def replay_bundle(
 
         base_full = _resolve_optional_path(base_entry.get("full_page_path"), base_dir)
         curr_full = _resolve_optional_path(curr_entry.get("full_page_path"), base_dir)
+        for role_label, fpath in (
+            ("baseline_viewport", base_vp),
+            ("current_viewport", curr_vp),
+            ("baseline_full", base_full),
+            ("current_full", curr_full),
+        ):
+            if fpath is not None and fpath.exists():
+                artifact_hashes[f"{sample_id}:{role_label}"] = _sha256_file(fpath)
+
         base_snap = _snapshot_from_entry(base_entry, base_dir)
         curr_snap = _snapshot_from_entry(curr_entry, base_dir)
 
@@ -287,12 +407,13 @@ def replay_bundle(
             ssim_below_fold_review_max=th.ssim_below_fold_review_max,
             detector_registry=detector_registry,
         )
+        is_recap = bool(sample.get("is_recapture_confirmation", False))
         decision = evaluate_diff(
             metrics=metrics,
             thresholds=th,
             baseline_id=str(sample.get("baseline_id", f"bl_replay_{idx}")),
             ml_status="DISABLED",
-            is_recapture_confirmation=bool(sample.get("is_recapture_confirmation", False)),
+            is_recapture_confirmation=is_recap,
         )
         dur_ms = round((time.monotonic() - t0) * 1000.0, 3)
 
@@ -304,20 +425,36 @@ def replay_bundle(
             if not parity_match:
                 parity_mismatches += 1
 
-        records.append(
-            {
-                "sample_id": sample_id,
-                "label": sample.get("label"),
-                "content_verdict": decision.content_verdict,
-                "reason_codes": list(decision.reason_codes),
-                "scores": metrics.to_scores_dict(),
-                "replay_latency_ms": dur_ms,
-                "runtime_parity_match": parity_match,
-                "ablation_signals": _extract_anomaly_signals(metrics, th),
-            }
-        )
+        expected_reasons = sample.get("runtime_reason_codes")
+        reason_match: bool | None = None
+        if isinstance(expected_reasons, list):
+            reason_code_checked += 1
+            reason_match = sorted(set(decision.reason_codes)) == sorted(set(str(x) for x in expected_reasons))
+            if not reason_match:
+                reason_code_mismatches += 1
 
-    ablation = run_signal_ablation(records) if include_ablation else {"available": False, "reason": "DISABLED"}
+        rec_out = {
+            "sample_id": sample_id,
+            "label": sample.get("label"),
+            "is_recapture_confirmation": is_recap,
+            "content_verdict": decision.content_verdict,
+            "reason_codes": list(decision.reason_codes),
+            "scores": metrics.to_scores_dict(),
+            "replay_latency_ms": dur_ms,
+            "runtime_parity_match": parity_match,
+            "runtime_reason_codes_match": reason_match,
+            "ablation_signals": _extract_anomaly_signals(metrics, th),
+        }
+        records.append(rec_out)
+        metrics_items.append((rec_out, metrics, th))
+
+    if include_ablation:
+        ablation = run_signal_ablation(records)
+        if ablation.get("available"):
+            ablation["single_signal_descriptive"] = ablation["groups"]
+            ablation["pipeline_leave_one_group_out"] = run_pipeline_leave_one_group_out(metrics_items)
+    else:
+        ablation = {"available": False, "reason": "DISABLED"}
 
     return {
         "schema_version": REPLAY_SCHEMA_VERSION,
@@ -327,13 +464,21 @@ def replay_bundle(
         "provenance": {
             "scoring_function_version": f"replay:{REPLAY_SCHEMA_VERSION}/rules:{RULES_VERSION}",
             "config_hash": cfg_digest,
+            "manifest_sha256": manifest_sha256,
+            "artifact_hashes": artifact_hashes,
+            "plugins": plugins_meta,
             "git_sha": get_git_sha(),
         },
         "feature_usage_audit": FEATURE_USAGE_AUDIT,
         "runtime_parity": {
             "checked": parity_checked,
             "mismatches": parity_mismatches,
-            "all_matched": parity_mismatches == 0,
+            "unchecked": len(records) - parity_checked,
+            "all_matched": (
+                False if parity_mismatches else True if 0 < parity_checked == len(records) else None
+            ),
+            "reason_code_checked": reason_code_checked,
+            "reason_code_mismatches": reason_code_mismatches,
         },
         "sample_count": len(records),
         "ablation": ablation,

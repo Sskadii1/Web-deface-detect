@@ -146,7 +146,7 @@ python checker.py watch --config config.yaml
 python checker.py report --config config.yaml --target example-portal --output latest_report.html
 python checker.py report --config config.yaml --target example-portal --relative-images --output latest_report.html
 
-# 8. Evaluate a labeled manifest (schema v2.0.0, Protocol A/B, strict independent cal split)
+# 8. Evaluate a labeled manifest (schema v2.1.0, Protocol A/B, strict independent cal split)
 python checker.py evaluate --manifest docs/examples/p5_demo_manifest.json --strict --output eval_report.json --json
 
 # 9. Replay local PNG + HTML/snapshot bundles offline through compare_snapshots + evaluate_diff
@@ -155,9 +155,11 @@ python checker.py replay --manifest replay_bundle.json --ablation --output repla
 
 > **Evaluation Contract Notes**:
 > - `baseline_score` must be finite and normalized in `[0, 1]`; binary `label` must be integer `0` or `1`.
+> - `pr_auc` reports **tie-aware step Average Precision** (`STEP_AVERAGE_PRECISION_TIE_AWARE`), invariant to row ordering inside tied scores.
 > - `ml_logits` in `evaluate` must be finite binary pairs `[clean, defaced]` across all evaluated rows. The unmapped 5-output `final_model.h5` is **never** sliced to binary logits and remains observe-only.
-> - Use a separate `cal` split (`--strict`) to fit conformal quantile $\hat{q}$ after freezing temperature $T$ on `val`. Legacy manifests without `cal` are marked `val_reused_descriptive_only` (`coverage_guarantee_claimed: false`).
+> - Use a separate `cal` split (`--strict`) to fit conformal quantile $\hat{q}$ after freezing temperature $T$ on `val`. `--strict` forbids `--no-temporal-check`, rejects single-class `val` splits, and reports `null` for missing per-mode telemetry.
 > - `hybrid` is a fused ranking score, not a calibrated probability; its `ece`, `conformal_coverage`, and `conformal_abstain_rate` are explicitly reported as `null` (`NOT_CALIBRATED`).
+> - Synthetic P6 template (no real data): [docs/examples/p6_manifest_template.json](docs/examples/p6_manifest_template.json). Real runtime lifecycle evaluation lives in `src/web_deface_detect/lifecycle_eval.py`.
 
 ### Extending With Custom Detectors
 

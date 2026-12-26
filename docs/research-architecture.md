@@ -123,43 +123,35 @@ Call `registry.discover_entry_points()` and pass `detector_registry=registry` to
 
 ---
 
-## 4. Reproducible Evaluation Harness (`checker.py evaluate`) & Offline Replay (`checker.py replay`)
+## 4. Reproducible Evaluation Harness (`checker.py evaluate`), Lifecycle Evaluation & Offline Replay (`checker.py replay`)
 
-Manifest schema: [schemas/evaluation_manifest.schema.json](schemas/evaluation_manifest.schema.json) (v`2.0.0`). Example synthetic manifest: [examples/p5_demo_manifest.json](examples/p5_demo_manifest.json).
+Manifest schema: [schemas/evaluation_manifest.schema.json](schemas/evaluation_manifest.schema.json) (v`2.1.0`). Example synthetic manifests: [examples/p5_demo_manifest.json](examples/p5_demo_manifest.json) and [examples/p6_manifest_template.json](examples/p6_manifest_template.json).
 
-### 4.1 Strict Split Protocol & Anti-Leakage Controls
+### 4.1 Strict Split Protocol, Anti-Leakage & Field Coverage Accounting
 
 `eval_harness.py` supports four splits (`train`, `val`, `cal`, `test`) and two distinct protocols:
 
 - **Protocol B (`protocol_b_new_sites`, default)**: unseen sites across all splits with independent clean baselines approved before observations/incidents.
-- **Protocol A (`protocol_a_known_sites_future`)**: future observations on known sites using previously approved past baselines (`enforce_temporal=True` is mandatory).
+- **Protocol A (`protocol_a_known_sites_future`)**: requires every test site to have prior history in `train`/`val`/`cal` (`enforce_temporal=True` is mandatory). Reports `protocol_a_site_history` separating `test_sites_seen_in_train` from `test_sites_first_seen_in_val_or_cal_only`.
 
-Mandatory checks before computing metrics (`SPLIT_LEAKAGE_DETECTED` with `checked_samples` and `rejected_samples`):
+`validate_no_split_leakage()` counts `total_violation_count` independently of the 25-example `details` display cap and reports exact `field_coverage` (`present`, `missing`, `checked`, `all_present`) for `baseline_approved_at_utc`, `content_sha256`, `incident_id`, `dhash`, and `image_path`. Flags such as `content_hash_checked` and `baseline_causality_checked` are `true` **only** when every sample in the manifest has valid evidence. When `content_path` is absent, `content_hash_verification_mode` explicitly records `format_only_not_hashed_from_bytes`. When `image_path` is present, its `dHash` is recomputed and checked against any supplied `dhash`.
 
-1. **Schema & column integrity**: rejects unknown split names (JSON & JSONL), invalid/duplicate `sample_id`, invalid `site_id`, missing/naive `timestamp_utc`, missing/unreadable `image_path` (resolved relative to manifest directory), non-binary `label`, non-finite or out-of-`[0, 1]` `baseline_score`, partial `ml_logits` columns, and non-binary/non-finite `ml_logits` (never slices 5-output unmapped H5 logits).
-2. **Site disjointness** (Protocol B) and **temporal ordering** (`train <= val <= cal <= test`).
-3. **Cross-split exact `content_sha256`**, **`incident_id`**, and **64-bit `dHash` near-duplicate** ($\text{Hamming} \le 4$) isolation.
-4. **Baseline temporal causality**: verifies `baseline_approved_at_utc <= timestamp_utc` and `baseline_approved_at_utc <= incident_started_at_utc`.
+### 4.2 Metrics, Tie-Aware Step AP & Conformal Policies
 
-### 4.2 Calibration & Hybrid Contract
+- **`pr_auc` (`STEP_AVERAGE_PRECISION_TIE_AWARE`)**: integrates one step per distinct score threshold (including the full tie group at once), making AP strictly invariant to sample ordering inside tied scores. Returns `null` when test has zero positives.
+- **Single-class `val` guard**: `--strict` rejects single-class `val`; legacy mode falls back safely to `0.5` (`SINGLE_CLASS_VAL_FALLBACK`) rather than `0.0`.
+- **Two explicit conformal policies** in `abstention_breakdown`:
+  1. `overall_with_abstention_as_non_alert`: threshold-gated prediction when `|C(x)| == 1`, non-alert on abstention.
+  2. `overall_conformal_singleton_policy`: singleton class `c` directly when `|C(x)| == 1`, non-alert on abstention.
+  Both include their own confusion matrices, `incident_metrics`, and `cluster_ci_95`, plus `singleton_threshold_disagreement_count`.
+- **Simulated vs operational incident evaluation**: `eval_harness.py` labels prediction-derived incident metrics as `SIMULATED_FROM_PREDICTIONS_NOT_RUNTIME_EVENTS` and separates pre-incident false positives from real detections. `src/web_deface_detect/lifecycle_eval.py` evaluates real runtime `OPEN`/`UPDATE`/`RECOVERED` event streams and computes `valid_site_days` from merged monitoring intervals minus outage gaps (`null` with `MISSING_MONITORING_WINDOWS` when absent).
+- **`publication_readiness`**: always explicitly lists blocking reasons (including `REAL_WORLD_ACCURACY_UNVERIFIED`, missing baseline approval dates, descriptive-only calibration, missing monitoring windows, or `< 10` sites for cluster CI).
 
-- `val` tunes decision thresholds and freezes temperature $T$.
-- `cal` (required under `--strict` when ML logits are present) fits conformal quantile $\hat{q}$ using exact order statistic $r = \lceil (n + 1)(1 - \alpha) \rceil$ (`rank > n` → `1.0`; `rank == n` → largest finite score).
-- Legacy manifests without `cal` report `conformal_source: "val_reused_descriptive_only"` and `descriptive_only: true`. Even with `cal`, `coverage_guarantee_claimed` remains `false` under potential temporal/domain shift.
-- `hybrid` is a fused ranking score, not a calibrated probability: `ece`, `conformal_coverage`, and `conformal_abstain_rate` are `null` (`calibration_status: "NOT_CALIBRATED"`).
+### 4.3 Replay Provenance & Leave-One-Group-Out Pipeline Ablation
 
-### 4.3 Reported Metrics
+`checker.py replay --manifest replay_bundle.json --ablation --json` records `manifest_sha256`, per-artifact SHA-256 hashes, full `ThresholdsConfig` + plugin `name`/`version`/`config` inside `config_hash`, and `git_sha`. `runtime_parity.all_matched` is `null` if no/partial `runtime_verdict` values were provided, `false` on any mismatch, and `true` only when every sample was checked and matched.
 
-Each mode (`baseline_only`, `ml_only`, `hybrid`) reports:
-
-- Scan-level confusion matrix (`tp`, `fp`, `fn`, `tn`), `precision`, `recall`, `f1`, `pr_auc`, `site_count`, `site_days`, `observation_window_hours`, `false_positives_per_site_day`, `inconclusive_rate`, and per-mode `detection_latency_ms` (`null` with `not_measured_per_mode` in `--strict` mode if only shared latency exists).
-- Incident-level metrics (`true_incidents`, `detected_incidents`, `unique_open_alerts`, `false_alerts_per_site_day`, `time_to_first_open_sec`).
-- Conformal abstention breakdown (`abstain_count`, `abstain_rate`, `coverage`, overall metrics with abstentions treated as non-alerts, and separate `decided_subset` metrics).
-- Deterministic site-cluster bootstrap 95% CI when `site_count >= 10` (`INSUFFICIENT_SITES` otherwise).
-
-### 4.4 Offline Replay & Feature Usage Audit
-
-`checker.py replay --manifest replay_bundle.json --ablation --json` runs the real `compare_snapshots()` and `evaluate_diff()` functions offline (zero network access), records `score_source: "runtime_replay"`, `scoring_function_version`, `config_hash`, and `git_sha`, checks runtime-vs-replay verdict parity, and compares feature groups on the exact same sample set **without** adding arbitrary weights to `decision.py`.
+`ablation` clearly separates descriptive single-signal scoring (`single_signal_descriptive`) from **`pipeline_leave_one_group_out`** (`full_pipeline`, `without_visual`, `without_text`, `without_dom`, `without_supply_chain`) re-running `evaluate_diff()` on the exact same replay set.
 
 **Current Feature Usage Audit (`replay.py`):**
 

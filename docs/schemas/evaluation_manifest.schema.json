@@ -2,27 +2,35 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/Sskadii1/Web-deface-detect/docs/schemas/evaluation_manifest.schema.json",
   "title": "Web-deface-detect Evaluation Manifest Schema",
-  "version": "2.0.0",
-  "description": "Versioned evaluation manifest supporting train/val/cal/test splits, Protocol A (known sites future) and Protocol B (unseen sites), strict binary [clean, defaced] logits, normalized [0, 1] baseline scores, incident causality fields, and per-mode telemetry. Unmapped 5-output HDF5 models must NOT be sliced to fit this binary schema.",
+  "version": "2.1.0",
+  "description": "Versioned evaluation manifest supporting train/val/cal/test splits, Protocol A (known sites future) and Protocol B (unseen sites), strict binary [clean, defaced] logits, normalized [0, 1] baseline scores, incident causality fields, monitoring windows, P6 provenance metadata, and per-mode telemetry. Unmapped 5-output HDF5 models must NOT be sliced to fit this binary schema.",
   "type": "object",
   "properties": {
     "schema_version": {
       "type": "string",
-      "enum": ["1.0.0", "1.1.0", "2.0.0"]
+      "enum": ["1.0.0", "1.1.0", "2.0.0", "2.1.0"]
     },
     "protocol": {
       "type": "string",
       "enum": ["protocol_b_new_sites", "protocol_a_known_sites_future"],
       "default": "protocol_b_new_sites"
     },
-    "description": {
-      "type": "string"
-    },
-    "note": {
-      "type": "string"
-    },
+    "description": { "type": "string" },
+    "note": { "type": "string" },
     "metadata": {
-      "type": "object"
+      "type": "object",
+      "properties": {
+        "usage_rights": { "type": "string" },
+        "content_normalization_rule": { "type": "string" },
+        "monitoring_windows": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/windowInterval" }
+        },
+        "outage_windows": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/windowInterval" }
+        }
+      }
     },
     "splits": {
       "type": "object",
@@ -38,6 +46,16 @@
   "required": ["splits"],
   "additionalProperties": false,
   "$defs": {
+    "windowInterval": {
+      "type": "object",
+      "required": ["site_id", "start_utc", "end_utc"],
+      "additionalProperties": false,
+      "properties": {
+        "site_id": { "type": "string", "minLength": 1 },
+        "start_utc": { "type": "string", "format": "date-time" },
+        "end_utc": { "type": "string", "format": "date-time" }
+      }
+    },
     "record": {
       "type": "object",
       "required": ["sample_id", "site_id", "timestamp_utc", "label"],
@@ -58,6 +76,9 @@
           "enum": [0, 1],
           "description": "0=clean, 1=defaced."
         },
+        "label_evidence": { "type": "string" },
+        "score_source": { "type": "string" },
+        "usage_rights": { "type": "string" },
         "dhash": {
           "oneOf": [
             { "type": "string", "pattern": "^(0x)?[0-9a-fA-F]{1,16}$" },
@@ -73,6 +94,10 @@
           "type": "string",
           "pattern": "^[0-9a-fA-F]{64}$"
         },
+        "content_path": { "type": "string", "minLength": 1 },
+        "content_normalization_rule": { "type": "string" },
+        "baseline_id": { "type": "string", "minLength": 1 },
+        "baseline_version": { "type": "integer", "minimum": 1 },
         "baseline_score": {
           "type": "number",
           "minimum": 0.0,
